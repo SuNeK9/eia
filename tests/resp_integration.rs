@@ -611,6 +611,7 @@ async fn metrics_endpoint_status_content_type_values_and_404() {
         "eia_memory_bytes_current",
         "eia_shadow_metadata_bytes_current",
         "eia_active_leases_current",
+        "eia_pending_read_observations_current",
     ];
     for name in names {
         assert!(body.contains(&format!("{name} ")), "missing {name}");

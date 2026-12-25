@@ -39,6 +39,7 @@ fn metrics_excludes_expired_keys_and_leases_without_a_background_worker() {
         "memory_bytes_current",
         "shadow_metadata_bytes_current",
         "active_leases_current",
+        "pending_read_observations_current",
     ] {
         assert!(body.contains(&format!("eia_{name} 0\n")), "{name}");
     }

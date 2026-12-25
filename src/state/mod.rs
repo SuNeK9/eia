@@ -136,6 +136,8 @@ impl<P: EvictionPolicy> ServerState<P> {
     pub fn leases(&self) -> &LeaseCoordinator {
         &self.leases
     }
+    /// Reads still waiting for a fill: missed GETs plus one per lease grant.
+    /// Expired ones count until the next sweep.
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }

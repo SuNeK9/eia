@@ -98,6 +98,11 @@ pub fn render(state: &DynState) -> String {
             "gauge",
             guard.active_lease_count().to_string(),
         ),
+        (
+            "eia_pending_read_observations_current",
+            "gauge",
+            guard.pending_count().to_string(),
+        ),
     ];
     let mut output = String::new();
     for (name, kind, value) in values {
