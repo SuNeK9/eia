@@ -439,6 +439,17 @@ fn resp2_frame_roundtrip_and_partial_parser() {
 }
 
 #[test]
+fn parser_accepts_maximum_depth_and_rejects_one_more_level() {
+    let valid = format!("{}+ok\r\n", "*1\r\n".repeat(16));
+    assert!(parse_frame(valid.as_bytes()).is_ok());
+    let too_deep = format!("{}+ok\r\n", "*1\r\n".repeat(17));
+    assert_eq!(
+        parse_frame(too_deep.as_bytes()),
+        Err(eia::protocol::ParseError::TooDeep)
+    );
+}
+
+#[test]
 fn cli_help_describes_the_active_metrics_listener() {
     use clap::{Parser, error::ErrorKind};
     use eia::config::Cli;
