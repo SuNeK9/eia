@@ -128,12 +128,16 @@ async fn standard_commands_and_ttl() {
     let server = start(10, 1000).await;
     let mut c = Client::connect(server.addr).await;
     assert_eq!(c.call(&["pInG"]).await, Frame::simple("PONG"));
+    assert_eq!(c.call(&["SELECT", "0"]).await, Frame::simple("OK"));
     assert_eq!(c.call(&["PING", "hello"]).await, b("hello"));
     assert_eq!(c.call(&["GET", "missing"]).await, Frame::Bulk(None));
     assert_eq!(
         c.call(&["SET", "a", "v", "EX", "5"]).await,
         Frame::simple("OK")
     );
+    assert_eq!(c.call(&["GET", "a"]).await, b("v"));
+    error(c.call(&["SELECT", "1"]).await);
+    error(c.call(&["SELECT", "not-a-number"]).await);
     assert_eq!(c.call(&["GET", "a"]).await, b("v"));
     assert_eq!(
         c.call(&["EXISTS", "a", "a", "missing"]).await,
