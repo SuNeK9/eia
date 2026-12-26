@@ -647,6 +647,12 @@ async fn stats_reset_preserves_entries_classes_leases_and_topkeys_sorting() {
     let top = json(c.call(&["COST.STATS", "TOPKEYS", "2"]).await);
     assert_eq!(top.as_array().unwrap().len(), 2);
     assert_eq!(top[1]["cost_micro_usd"], 10);
+    assert_eq!(
+        json(c.call(&["COST.STATS", "TOPKEYS", "0"]).await),
+        Value::Array(vec![])
+    );
+    error(c.call(&["COST.STATS", "TOPKEYS", "-1"]).await);
+    error(c.call(&["COST.STATS", "TOPKEYS", "nope"]).await);
     let lease = token(c.call(&["CACHE.LEASE.ACQUIRE", "pending"]).await);
     c.call(&["GET", "key11"]).await;
     assert_eq!(c.call(&["COST.STATS", "RESET"]).await, Frame::simple("OK"));
