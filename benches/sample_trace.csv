@@ -1,0 +1,7 @@
+timestamp_ms,key,value_bytes,cost_micro_usd_optional,ttl_s_optional
+0,a,32,100,
+1,b,64,1,
+2,a,32,100,
+3,c,16,500,1
+4,b,64,1,
+1005,c,16,500,1

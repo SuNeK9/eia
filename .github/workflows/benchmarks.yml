@@ -1,0 +1,118 @@
+name: Manual benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Repetitions per configuration
+        type: string
+        default: '5'
+      ops_per_client:
+        description: Timed operations per client
+        type: string
+        default: '500'
+      clients:
+        description: Comma-separated client counts
+        type: string
+        default: '1,4,8,16,32,64'
+      include_external:
+        description: Install and compare external cache servers
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manual-benchmarks-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Provision external servers
+        if: inputs.include_external
+        shell: bash
+        run: |
+          sudo apt-get update
+          for package in redis-server memcached valkey-server; do
+            if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove "$package"; then
+              echo "installed $package"
+            else
+              echo "SKIPPED $package: apt unavailable or conflicts with installed packages"
+            fi
+          done
+          for service in redis-server valkey-server memcached; do
+            sudo systemctl disable --now "$service" || true
+          done
+      - name: Record environment
+        shell: bash
+        run: |
+          mkdir -p bench-out
+          {
+            uname -a
+            lsb_release -a
+            nproc
+            lscpu
+            free -h
+            rustc --version
+            python3 --version
+            for binary in redis-server valkey-server memcached; do
+              if command -v "$binary" >/dev/null; then
+                echo "$binary:"
+                "$binary" --version
+              else
+                echo "$binary: not installed"
+              fi
+            done
+          } > bench-out/env.txt 2>&1
+      - name: Build release server
+        run: cargo build --release --locked
+      - name: Run trace smoke modes
+        shell: bash
+        run: |
+          cargo bench --locked --bench trace_replay -- benches/sample_trace.csv 1024 hit > bench-out/trace-hit.txt
+          cargo bench --locked --bench trace_replay -- benches/sample_trace.csv 1024 cost > bench-out/trace-cost.txt
+      - name: Run interleaved TCP comparisons
+        shell: bash
+        env:
+          BENCH_ROUNDS: ${{ inputs.rounds }}
+          BENCH_OPS: ${{ inputs.ops_per_client }}
+          BENCH_CLIENTS: ${{ inputs.clients }}
+          INCLUDE_EXTERNAL: ${{ inputs.include_external }}
+        run: |
+          servers=eia-lru,eia-gdsf,eia-adaptive
+          if [[ "$INCLUDE_EXTERNAL" == 'true' ]]; then
+            servers="$servers,redis,valkey,memcached"
+          fi
+          python3 scripts/bench/tcp_compare.py \
+            --rounds "$BENCH_ROUNDS" --ops-per-client "$BENCH_OPS" \
+            --clients "$BENCH_CLIENTS" --servers "$servers" \
+            --raw-csv bench-out/tcp-raw.csv --summary-md bench-out/tcp-summary.md \
+            2> bench-out/tcp-run.log
+      - name: Show results in run summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '## Environment'
+            echo '```text'
+            cat bench-out/env.txt 2>/dev/null || true
+            echo '```'
+            cat bench-out/tcp-summary.md 2>/dev/null || true
+            echo '## Trace smoke output'
+            echo '```text'
+            cat bench-out/trace-hit.txt bench-out/trace-cost.txt 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eia-benchmark-results
+          path: bench-out/
+          retention-days: 30
