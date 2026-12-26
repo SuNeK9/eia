@@ -21,6 +21,7 @@ pub async fn handle_connection<P: EvictionPolicy + Send + 'static>(
             match parse_frame(&buffer) {
                 Ok(Some((request, used))) => {
                     buffer.advance(used);
+                    let quit = matches!(&request, Frame::Array(args) if args.first().is_some_and(|arg| match arg { Frame::Bulk(Some(bytes)) | Frame::Simple(bytes) => bytes.eq_ignore_ascii_case(b"QUIT"), _ => false }));
                     let reply = {
                         let mut guard = state
                             .lock()
@@ -29,6 +30,9 @@ pub async fn handle_connection<P: EvictionPolicy + Send + 'static>(
                     };
                     // Reports are formatted here, after the state lock is released.
                     stream.write_all(&encode(&reply.into_frame())).await?;
+                    if quit {
+                        return Ok(());
+                    }
                 }
                 Ok(None) => break,
                 Err(error) => {

@@ -7,6 +7,7 @@ Only the commands below are implemented. `COST.*` and `CACHE.LEASE.*` are **EIA 
 | Command | Reply | Notes |
 |---|---|---|
 | `PING [message]` | `+PONG` or bulk message | |
+| `QUIT` | `+OK`, then close | Closes only the current client connection. |
 | `GET key` | bulk value or null | Lazy expiration; updates Production and Shadow observations. |
 | `SET key val [EX sec \| PX ms] [CLASS name] [COST_MICROUSD n \| COST_MS n]` | `+OK` or `-ERR` | TTL must be positive. Unknown class, duplicate/conflicting options, and oversized entries fail before mutation. |
 | `DEL key [key ...]` | integer deleted Production keys | Invalidates leases and Shadow entries even for absent keys. |

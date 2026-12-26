@@ -143,6 +143,10 @@ fn execute<P: EvictionPolicy>(
     let command = text_arg(&a[0])?.to_ascii_uppercase();
     let now = Instant::now();
     match command.as_str() {
+        "QUIT" => {
+            arity(a, 1, 1)?;
+            Ok(ok())
+        }
         "PING" => {
             arity(a, 1, 2)?;
             Ok(if a.len() == 1 {
