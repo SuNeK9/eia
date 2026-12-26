@@ -1,5 +1,73 @@
 # EIA benchmarks
 
+## Trace replay and TCP contention · 2026-12-26
+
+This section measures a **synthetic smoke fixture**, not public or production traffic. It adds a reader so public traces can be supplied later without bundling datasets or inventing costs. The fixture is `benches/sample_trace.csv`. Reproduce from the repository root:
+
+```sh
+cargo bench --locked --bench trace_replay -- benches/sample_trace.csv 1024 hit
+cargo bench --locked --bench trace_replay -- benches/sample_trace.csv 1024 cost
+cargo build --release --locked
+python3 scripts/bench/tcp_compare.py --ops-per-client 30 --runs 3 > benches/results/new-tcp.csv
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+CSV trace header: `timestamp_ms,key,value_bytes,cost_micro_usd_optional,ttl_s_optional`. Timestamps must be nondecreasing. Keys are UTF-8 tokens without commas; percent-encode commas/newlines in public datasets before conversion. `value_bytes` is the logical value length; the reader generates zero-filled values and uses no original value bytes. A converter should map a public trace's request timestamp, key and object size to these columns. Repeated rows model reads followed by fill on a miss. TTL begins at that fill. All four policies get the same rows, byte cap, cold start and deterministic lease seed. Capacity includes EIA's single `ENTRY_OVERHEAD` estimate per resident entry. No real trace was supplied for this run.
+
+`hit` mode reports hits, byte hits, evictions and expirations; cost output is `NA`. `cost` mode requires every row's measured cost or an explicit fourth `ASSUMED_COST_MICROUSD` argument. An assumption is synthetic proxy pricing and must be disclosed. Cost accumulation is integer `u128` with saturating addition. `cost` totals represent estimated recomputation on misses; lease stampede savings are outside this trace replay. Percentages use floating point only for presentation.
+
+Smoke trace (`6` rows, `1024` logical bytes): all policies produced 2 hits, 4 misses, 33.333% hit rate, 42.857% byte hit rate, 0 evictions, 1 expiration and 307 production logical bytes. `hit` mode printed `NA`; `cost` mode printed **1,101 µUSD** for each policy. This tiny fixture cannot distinguish policy quality.
+
+TCP runner: `scripts/bench/tcp_compare.py` uses Python stdlib sockets and one outstanding request per connection (pipeline depth 1). It checks for installed `redis-server`, `valkey-server` and `memcached`, starts each found server with persistence disabled where applicable, a loopback listener, and the same nominal `--max-bytes`/`maxmemory` cap. EIA runs LRU, GDSF and Adaptive; its CLI has no standalone LFU mode, so LFU appears in trace replay only. The runner uses 64-byte values, 128 keys, a short warmup, 1/4/8/16/32/64 clients, 95/50/10% GET mixes, and an EIA-only `CACHE.LEASE.ACQUIRE` WAIT workload. The latter has no equivalent fencing lease in the baselines. Each row has 3 runs of 30 operations per client. Throughput is measured over all client operations; latency percentiles are across those operations, with median across runs shown. RSS is read from `/proc/<pid>/status` (`VmRSS` at run end and process `VmHWM` peak). The runner terminates every process in a `finally` block and uses dynamically chosen loopback ports. Redis/Valkey maxmemory and Memcached's `-m` are *nominal* caps with different metadata/RSS definitions from EIA's logical byte cap, so memory comparisons need that caveat.
+
+Host: Kali GNU/Linux Rolling 2026.3, Linux 7.2.15+kali-amd64, Intel Core i3-1215U, 8 logical CPUs, 7.5 GiB RAM, `rustc 1.100.1 (20ddd0171 2026-11-25)`, Python 3 installed. `redis-benchmark 8.0.6` is installed. `redis-server`, `valkey-server`, `memcached`, `dragonfly`, `memtier_benchmark` and `hyperfine` were **not installed**; there are therefore no external-server measurements. No public trace was measured.
+
+Full raw results from this executed run: [`benches/results/2026-12-26-tcp.csv`](../benches/results/2026-12-26-tcp.csv). Selected rows below retain all negative results and show variation; timings are short and noisy.
+
+| Policy | Mix | Clients | ops/s min / median / max | p50 / p95 / p99 µs (median run values) | Steady / peak RSS MiB |
+|---|---|---:|---:|---:|---:|
+| lru | read95 | 1 | 13579 / 13735 / 22955 | 41.7 / 114.8 / 129.0 | 4.55 / 4.56 |
+| lru | read95 | 16 | 8359 / 9030 / 9933 | 1361.9 / 3929.4 / 5272.1 | 5.02 / 5.05 |
+| lru | read95 | 64 | 9993 / 15180 / 15185 | 3497.3 / 7410.7 / 10093.9 | 5.54 / 5.59 |
+| lru | balanced | 1 | 15928 / 18284 / 19081 | 44.8 / 56.4 / 123.9 | 5.59 / 5.59 |
+| lru | balanced | 16 | 18394 / 21027 / 22024 | 641.7 / 1251.9 / 1681.4 | 5.59 / 5.59 |
+| lru | balanced | 64 | 19417 / 19532 / 19633 | 2757.5 / 5632.0 / 7162.3 | 5.65 / 5.67 |
+| lru | write90 | 1 | 19368 / 20370 / 21181 | 41.1 / 49.7 / 53.1 | 5.67 / 5.67 |
+| lru | write90 | 16 | 19113 / 19603 / 20329 | 713.1 / 1388.3 / 1816.8 | 5.67 / 5.67 |
+| lru | write90 | 64 | 19101 / 20137 / 20435 | 2660.3 / 5239.8 / 6743.3 | 5.77 / 5.77 |
+| lru | lease_wait | 1 | 14353 / 14776 / 15953 | 58.7 / 74.8 / 94.4 | 5.77 / 5.77 |
+| lru | lease_wait | 16 | 10040 / 10224 / 10308 | 1433.7 / 2317.7 / 2793.6 | 5.77 / 5.77 |
+| lru | lease_wait | 64 | 9859 / 9925 / 10123 | 5918.9 / 9612.7 / 11447.4 | 5.77 / 5.77 |
+| gdsf | read95 | 1 | 18874 / 20973 / 22899 | 38.5 / 50.9 / 60.1 | 4.59 / 4.59 |
+| gdsf | read95 | 16 | 17472 / 19408 / 22444 | 689.9 / 1381.6 / 1871.6 | 4.96 / 4.97 |
+| gdsf | read95 | 64 | 18429 / 18903 / 19969 | 2824.4 / 5871.6 / 7543.0 | 5.33 / 5.56 |
+| gdsf | balanced | 1 | 20429 / 20441 / 20950 | 40.9 / 51.1 / 76.4 | 5.56 / 5.56 |
+| gdsf | balanced | 16 | 19615 / 20175 / 23596 | 687.9 / 1313.7 / 1629.1 | 5.59 / 5.59 |
+| gdsf | balanced | 64 | 18532 / 19909 / 20301 | 2697.0 / 5512.9 / 7337.9 | 5.69 / 5.72 |
+| gdsf | write90 | 1 | 21178 / 24329 / 36722 | 22.0 / 46.4 / 78.8 | 5.72 / 5.72 |
+| gdsf | write90 | 16 | 20840 / 21299 / 22228 | 655.5 / 1277.3 / 1489.5 | 5.72 / 5.72 |
+| gdsf | write90 | 64 | 21051 / 21280 / 22335 | 2478.6 / 4976.5 / 6273.3 | 5.80 / 5.83 |
+| gdsf | lease_wait | 1 | 13283 / 14184 / 14936 | 57.0 / 101.6 / 124.3 | 5.83 / 5.83 |
+| gdsf | lease_wait | 16 | 9800 / 10329 / 10627 | 1416.4 / 2255.8 / 2874.1 | 5.83 / 5.83 |
+| gdsf | lease_wait | 64 | 9658 / 9931 / 10272 | 5902.8 / 9599.7 / 11304.3 | 5.88 / 5.89 |
+| adaptive | read95 | 1 | 15959 / 16911 / 17235 | 49.0 / 64.2 / 73.6 | 4.60 / 4.61 |
+| adaptive | read95 | 16 | 19310 / 19968 / 19982 | 695.7 / 1422.2 / 1901.6 | 5.28 / 5.38 |
+| adaptive | read95 | 64 | 12881 / 14239 / 16680 | 3770.2 / 7493.2 / 9263.2 | 5.82 / 5.89 |
+| adaptive | balanced | 1 | 18056 / 18602 / 18782 | 45.4 / 59.6 / 80.2 | 5.89 / 5.89 |
+| adaptive | balanced | 16 | 18285 / 18291 / 19703 | 740.2 / 1403.9 / 1764.4 | 5.89 / 5.89 |
+| adaptive | balanced | 64 | 18860 / 19224 / 19533 | 2734.4 / 5664.0 / 7041.6 | 5.95 / 6.00 |
+| adaptive | write90 | 1 | 18881 / 19118 / 19479 | 44.0 / 53.3 / 62.2 | 6.00 / 6.00 |
+| adaptive | write90 | 16 | 16979 / 17304 / 19962 | 760.6 / 1724.8 / 2114.0 | 6.00 / 6.00 |
+| adaptive | write90 | 64 | 14605 / 16375 / 18360 | 3027.0 / 7220.3 / 9587.6 | 6.08 / 6.09 |
+| adaptive | lease_wait | 1 | 13204 / 16937 / 25188 | 25.8 / 80.8 / 103.4 | 6.09 / 6.09 |
+| adaptive | lease_wait | 16 | 8967 / 9959 / 10544 | 1491.4 / 2436.9 / 3151.9 | 6.09 / 6.09 |
+| adaptive | lease_wait | 64 | 8420 / 8441 / 9023 | 6861.1 / 11784.9 / 14590.0 | 6.12 / 6.12 |
+
+Observed symptoms for follow-up measurement: at 16 clients, EIA LRU read95 median throughput fell from 13,735 to 9,030 ops/s while p99 rose from 129 to 5,272 µs; at 64 clients, Adaptive write90 had 16,375 ops/s versus LRU 20,137 and GDSF 21,280, with p99 9,588 µs; at 64 clients, Adaptive lease WAIT p99 was 14,590 µs. These measurements do not isolate mutex time from Python scheduling, loopback transport or allocator effects. A later profiling PR should separate them before optimizing.
+
+
 ## GET wait behind observability requests · 2026-12-21
 
 ```sh

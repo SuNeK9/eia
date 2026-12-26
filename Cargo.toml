@@ -30,3 +30,7 @@ harness = false
 [[bench]]
 name = "observability"
 harness = false
+
+[[bench]]
+name = "trace_replay"
+harness = false
