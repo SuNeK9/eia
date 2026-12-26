@@ -22,6 +22,8 @@ python3 scripts/bench/tcp_compare.py --rounds 2 --ops-per-client 50 --warmup-ops
 It produced 48 individual raw rows and two Markdown tables; the first round began `eia-lru, eia-gdsf, eia-adaptive` and the second rotated to `eia-gdsf, eia-adaptive, eia-lru`. This smoke validates execution and ordering, not a performance ranking.
 
 
+The first manual Actions attempt (run `51985429154`) stopped at the first Memcached warmup. Its uploaded artifact contains five completed 1-client read95 rows (EIA LRU/GDSF/Adaptive, Redis, Valkey), not a complete comparison. The Memcached adapter sent Python's text representation of a bytes value while declaring the raw payload length. The runner now sends raw bytes and reports the worker exception if warmup breaks the client barrier. Those five partial rows are excluded from comparison tables.
+
 ## Trace replay and TCP contention · 2026-12-26
 
 This section measures a **synthetic smoke fixture**, not public or production traffic. It adds a reader so public traces can be supplied later without bundling datasets or inventing costs. The fixture is `benches/sample_trace.csv`. Reproduce from the repository root:
