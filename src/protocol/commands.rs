@@ -155,6 +155,14 @@ fn execute<P: EvictionPolicy>(
                 Frame::bulk(a[1].clone())
             })
         }
+        "SELECT" => {
+            arity(a, 2, 2)?;
+            if u64_arg(&a[1])? == 0 {
+                Ok(ok())
+            } else {
+                Err("ERR only database 0 is supported".into())
+            }
+        }
         "GET" => {
             arity(a, 2, 2)?;
             Ok(Frame::Bulk(
