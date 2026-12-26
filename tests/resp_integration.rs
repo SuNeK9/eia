@@ -158,6 +158,18 @@ async fn standard_commands_and_ttl() {
 }
 
 #[tokio::test]
+async fn quit_replies_and_closes_only_its_connection() {
+    let server = start(10, 1000).await;
+    let mut c = Client::connect(server.addr).await;
+    c.raw(&encode(&command(&["QUIT"]))).await;
+    assert_eq!(c.read().await, Frame::simple("OK"));
+    let mut tail = [0; 1];
+    assert_eq!(c.stream.read(&mut tail).await.unwrap(), 0);
+    let mut other = Client::connect(server.addr).await;
+    assert_eq!(other.call(&["PING"]).await, Frame::simple("PONG"));
+}
+
+#[tokio::test]
 async fn write_options_cost_classes_and_stats_suite() {
     let server = start(10, 1000).await;
     let mut c = Client::connect(server.addr).await;
