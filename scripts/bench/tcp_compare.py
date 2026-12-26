@@ -98,8 +98,9 @@ def memcmd(sock, command, key, value):
             while remaining: remaining -= len(sock.recv(remaining))
             sock.makefile('rb', buffering=0).readline()
     else:
-        sock.sendall(f'set {key} 0 0 {len(value)}\r\n{value}\r\n'.encode())
-        if not sock.makefile('rb', buffering=0).readline().startswith(b'STORED'): raise RuntimeError('memcached SET failed')
+        sock.sendall(f'set {key} 0 0 {len(value)}\r\n'.encode() + value + b'\r\n')
+        reply = sock.makefile('rb', buffering=0).readline()
+        if reply != b'STORED\r\n': raise RuntimeError(f'memcached SET failed: {reply!r}')
 
 def worker(port, kind, mix, count, warmup, seed, ready, go, stampede=False):
     timings = []
@@ -115,14 +116,19 @@ def worker(port, kind, mix, count, warmup, seed, ready, go, stampede=False):
                 memcmd(sock, op, key, value)
             else:
                 resp(sock, (op, key) if op == 'GET' else (op, key, value.decode()))
-        for i in range(warmup):
-            request(i)
-        ready.wait()
-        go.wait()
-        for i in range(warmup, warmup + count):
-            begin = time.perf_counter_ns()
-            request(i)
-            timings.append((time.perf_counter_ns() - begin) / 1000)
+        try:
+            for i in range(warmup):
+                request(i)
+            ready.wait()
+            go.wait()
+            for i in range(warmup, warmup + count):
+                begin = time.perf_counter_ns()
+                request(i)
+                timings.append((time.perf_counter_ns() - begin) / 1000)
+        except BaseException:
+            ready.abort()
+            go.abort()
+            raise
     return timings
 
 def quantile(values, percent):
@@ -134,7 +140,12 @@ def measure(port, pid, kind, mix, clients, ops, warmup, stampede=False):
     go = threading.Barrier(clients + 1, timeout=30)
     with concurrent.futures.ThreadPoolExecutor(max_workers=clients) as pool:
         futures = [pool.submit(worker, port, kind, mix, ops, warmup, c, ready, go, stampede) for c in range(clients)]
-        ready.wait()
+        try:
+            ready.wait()
+        except threading.BrokenBarrierError:
+            for future in futures:
+                if future.done(): future.result()
+            raise
         start = time.perf_counter()
         go.wait()
         latencies = [x for future in futures for x in future.result()]

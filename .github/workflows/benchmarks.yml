@@ -86,6 +86,7 @@ jobs:
           BENCH_CLIENTS: ${{ inputs.clients }}
           INCLUDE_EXTERNAL: ${{ inputs.include_external }}
         run: |
+          trap 'echo "Benchmark failed; last 60 log lines:"; tail -n 60 bench-out/tcp-run.log' ERR
           servers=eia-lru,eia-gdsf,eia-adaptive
           if [[ "$INCLUDE_EXTERNAL" == 'true' ]]; then
             servers="$servers,redis,valkey,memcached"
