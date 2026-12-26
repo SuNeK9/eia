@@ -1,5 +1,27 @@
 # EIA benchmarks
 
+## Interleaved manual benchmark workflow
+
+After the workflow file is merged into the default branch, open **Actions → Manual benchmarks → Run workflow** and select the desired branch. GitHub does not expose a new `workflow_dispatch` workflow from a feature branch alone. Inputs are `rounds` (default 5), `ops_per_client` (500), `clients` (`1,4,8,16,32,64`), and `include_external` (true). The workflow runs on `ubuntu-24.04`, attempts Redis, Valkey and Memcached installation independently, records exact installed versions and skip reasons, builds EIA, runs both synthetic trace modes and the TCP sweep, then puts the environment and summary tables in the run summary. The `eia-benchmark-results` artifact retains raw per-run CSV, summary Markdown, trace output, environment details and run log for 30 days. GitHub-hosted runners are shared VMs: comparisons within one job are useful snapshots, not dedicated bare-metal throughput claims. No GitHub runner result has been measured yet.
+
+Local full run:
+
+```sh
+cargo build --release --locked
+python3 scripts/bench/tcp_compare.py --rounds 5 --ops-per-client 500 --warmup-ops 50 --cooldown-s 2 --clients 1,4,8,16,32,64 --servers eia-lru,eia-gdsf,eia-adaptive,redis,valkey,memcached --raw-csv /tmp/eia-raw.csv --summary-md /tmp/eia-summary.md
+```
+
+The runner skips requested external binaries it cannot find and logs each reason. `--cpu-set 0,2` pins the runner and its server children using Linux affinity and `taskset`; omit it for ordinary unpinned runs. Each round rotates server order, records every individual run in the raw CSV, and reports min/median/max throughput plus median latency percentiles and RSS separately for GET/SET mixes and EIA-only lease WAIT. Clients connect and warm up before the throughput timer starts. One request is outstanding per client; RESP2 is used for EIA/Redis/Valkey and ASCII for Memcached. Memory caps remain nominal because the servers account for overhead differently.
+
+Verified local smoke command (2 rounds, 50 timed operations/client, 5 warmup operations/client, 1 and 4 clients):
+
+```sh
+python3 scripts/bench/tcp_compare.py --rounds 2 --ops-per-client 50 --warmup-ops 5 --cooldown-s 0 --clients 1,4 --servers eia-lru,eia-gdsf,eia-adaptive --raw-csv /tmp/eia-bench-smoke-raw.csv --summary-md /tmp/eia-bench-smoke-summary.md
+```
+
+It produced 48 individual raw rows and two Markdown tables; the first round began `eia-lru, eia-gdsf, eia-adaptive` and the second rotated to `eia-gdsf, eia-adaptive, eia-lru`. This smoke validates execution and ordering, not a performance ranking.
+
+
 ## Trace replay and TCP contention · 2026-12-26
 
 This section measures a **synthetic smoke fixture**, not public or production traffic. It adds a reader so public traces can be supplied later without bundling datasets or inventing costs. The fixture is `benches/sample_trace.csv`. Reproduce from the repository root:
@@ -8,7 +30,7 @@ This section measures a **synthetic smoke fixture**, not public or production tr
 cargo bench --locked --bench trace_replay -- benches/sample_trace.csv 1024 hit
 cargo bench --locked --bench trace_replay -- benches/sample_trace.csv 1024 cost
 cargo build --release --locked
-python3 scripts/bench/tcp_compare.py --ops-per-client 30 --runs 3 > benches/results/new-tcp.csv
+# Historical 2026-12-26 run used the original sequential runner; raw output is preserved below.
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
@@ -20,7 +42,7 @@ CSV trace header: `timestamp_ms,key,value_bytes,cost_micro_usd_optional,ttl_s_op
 
 Smoke trace (`6` rows, `1024` logical bytes): all policies produced 2 hits, 4 misses, 33.333% hit rate, 42.857% byte hit rate, 0 evictions, 1 expiration and 307 production logical bytes. `hit` mode printed `NA`; `cost` mode printed **1,101 µUSD** for each policy. This tiny fixture cannot distinguish policy quality.
 
-TCP runner: `scripts/bench/tcp_compare.py` uses Python stdlib sockets and one outstanding request per connection (pipeline depth 1). It checks for installed `redis-server`, `valkey-server` and `memcached`, starts each found server with persistence disabled where applicable, a loopback listener, and the same nominal `--max-bytes`/`maxmemory` cap. EIA runs LRU, GDSF and Adaptive; its CLI has no standalone LFU mode, so LFU appears in trace replay only. The runner uses 64-byte values, 128 keys, a short warmup, 1/4/8/16/32/64 clients, 95/50/10% GET mixes, and an EIA-only `CACHE.LEASE.ACQUIRE` WAIT workload. The latter has no equivalent fencing lease in the baselines. Each row has 3 runs of 30 operations per client. Throughput is measured over all client operations; latency percentiles are across those operations, with median across runs shown. RSS is read from `/proc/<pid>/status` (`VmRSS` at run end and process `VmHWM` peak). The runner terminates every process in a `finally` block and uses dynamically chosen loopback ports. Redis/Valkey maxmemory and Memcached's `-m` are *nominal* caps with different metadata/RSS definitions from EIA's logical byte cap, so memory comparisons need that caveat.
+Historical TCP runner (before interleaving): `scripts/bench/tcp_compare.py` uses Python stdlib sockets and one outstanding request per connection (pipeline depth 1). It checks for installed `redis-server`, `valkey-server` and `memcached`, starts each found server with persistence disabled where applicable, a loopback listener, and the same nominal `--max-bytes`/`maxmemory` cap. EIA runs LRU, GDSF and Adaptive; its CLI has no standalone LFU mode, so LFU appears in trace replay only. The runner uses 64-byte values, 128 keys, a short warmup, 1/4/8/16/32/64 clients, 95/50/10% GET mixes, and an EIA-only `CACHE.LEASE.ACQUIRE` WAIT workload. The latter has no equivalent fencing lease in the baselines. Each row has 3 runs of 30 operations per client. Throughput is measured over all client operations; latency percentiles are across those operations, with median across runs shown. RSS is read from `/proc/<pid>/status` (`VmRSS` at run end and process `VmHWM` peak). The runner terminates every process in a `finally` block and uses dynamically chosen loopback ports. Redis/Valkey maxmemory and Memcached's `-m` are *nominal* caps with different metadata/RSS definitions from EIA's logical byte cap, so memory comparisons need that caveat.
 
 Host: Kali GNU/Linux Rolling 2026.3, Linux 7.2.15+kali-amd64, Intel Core i3-1215U, 8 logical CPUs, 7.5 GiB RAM, `rustc 1.100.1 (20ddd0171 2026-11-25)`, Python 3 installed. `redis-benchmark 8.0.6` is installed. `redis-server`, `valkey-server`, `memcached`, `dragonfly`, `memtier_benchmark` and `hyperfine` were **not installed**; there are therefore no external-server measurements. No public trace was measured.
 

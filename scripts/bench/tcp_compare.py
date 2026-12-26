@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Loopback RESP/ASCII contention measurements; no external Python packages."""
-import argparse, concurrent.futures, csv, os, shutil, socket, statistics, subprocess, sys, time
+import argparse, concurrent.futures, csv, os, shutil, socket, statistics, subprocess, sys, threading, time
+from collections import defaultdict
 from contextlib import contextmanager
 
 LEVELS = (1, 4, 8, 16, 32, 64)
@@ -21,7 +22,7 @@ def rss(pid, field='VmRSS:'):
     return 0
 
 @contextmanager
-def server(binary, policy, cap):
+def server(binary, policy, cap, cpu_set=None):
     port, metrics = free_port(), free_port()
     if binary == 'eia':
         cmd = ['target/release/eia', '--host', '127.0.0.1', '--port', str(port), '--metrics-port', str(metrics), '--max-bytes', str(cap), '--eviction-policy', policy]
@@ -29,6 +30,8 @@ def server(binary, policy, cap):
         cmd = [shutil.which(binary), '--bind', '127.0.0.1', '--port', str(port), '--save', '', '--appendonly', 'no', '--maxmemory', str(cap), '--maxmemory-policy', 'allkeys-lru', '--daemonize', 'no']
     else:
         cmd = [shutil.which('memcached'), '-l', '127.0.0.1', '-p', str(port), '-m', str(max(1, cap // 1048576)), '-U', '0']
+    if cpu_set:
+        cmd = [shutil.which("taskset"), "-c", cpu_set] + cmd
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         for _ in range(100):
@@ -98,60 +101,117 @@ def memcmd(sock, command, key, value):
         sock.sendall(f'set {key} 0 0 {len(value)}\r\n{value}\r\n'.encode())
         if not sock.makefile('rb', buffering=0).readline().startswith(b'STORED'): raise RuntimeError('memcached SET failed')
 
-def worker(port, kind, mix, count, seed, stampede=False):
+def worker(port, kind, mix, count, warmup, seed, ready, go, stampede=False):
     timings = []
     value = b'x' * 64
     with socket.create_connection(('127.0.0.1', port), 2) as sock:
-        sock.settimeout(5)
-        for i in range(count):
+        sock.settimeout(10)
+        def request(i):
             key = f'k{(seed * 17 + i * 31) % 128}'
             op = 'GET' if (i * 37 + seed * 11) % 100 < mix else 'SET'
-            begin = time.perf_counter_ns()
             if stampede:
                 resp(sock, ('CACHE.LEASE.ACQUIRE', f'hot{seed % 4}'))
             elif kind == 'memcached':
                 memcmd(sock, op, key, value)
             else:
                 resp(sock, (op, key) if op == 'GET' else (op, key, value.decode()))
+        for i in range(warmup):
+            request(i)
+        ready.wait()
+        go.wait()
+        for i in range(warmup, warmup + count):
+            begin = time.perf_counter_ns()
+            request(i)
             timings.append((time.perf_counter_ns() - begin) / 1000)
     return timings
 
 def quantile(values, percent):
-    return sorted(values)[min(len(values)-1, (len(values) * percent + 99) // 100 - 1)]
+    values = sorted(values)
+    return values[min(len(values) - 1, (len(values) * percent + 99) // 100 - 1)]
 
-def measure(port, pid, kind, mix, clients, ops, repeats, stampede=False):
-    out = []
-    for run in range(repeats):
-        # Fresh keys per run; warm all reads through the same protocol.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=clients) as pool:
-            list(pool.map(lambda c: worker(port, kind, 0, 8, c + run * 1000), range(clients)))
-            start = time.perf_counter()
-            futures = [pool.submit(worker, port, kind, mix, ops, c + run * 1000, stampede) for c in range(clients)]
-            latencies = [x for future in futures for x in future.result()]
-            elapsed = time.perf_counter() - start
-        out.append((len(latencies) / elapsed, quantile(latencies, 50), quantile(latencies, 95), quantile(latencies, 99), rss(pid), rss(pid, 'VmHWM:')))
-    return out
+def measure(port, pid, kind, mix, clients, ops, warmup, stampede=False):
+    ready = threading.Barrier(clients + 1, timeout=30)
+    go = threading.Barrier(clients + 1, timeout=30)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=clients) as pool:
+        futures = [pool.submit(worker, port, kind, mix, ops, warmup, c, ready, go, stampede) for c in range(clients)]
+        ready.wait()
+        start = time.perf_counter()
+        go.wait()
+        latencies = [x for future in futures for x in future.result()]
+        elapsed = time.perf_counter() - start
+    return (len(latencies) / elapsed, quantile(latencies, 50), quantile(latencies, 95), quantile(latencies, 99), rss(pid), rss(pid, 'VmHWM:'))
+
+def summary(raw, output):
+    groups = defaultdict(list)
+    for row in raw:
+        groups[(row['server'], row['policy'], row['mix'], row['clients'])].append(row)
+    with open(output, 'w') as file:
+        file.write('# TCP contention benchmark\n\n')
+        file.write('RESP2: EIA/Redis/Valkey. Memcached: ASCII. One outstanding request per client. Lease WAIT is EIA-only. RSS is Linux VmRSS/VmHWM.\n\n')
+        for lease in (False, True):
+            file.write('## EIA lease WAIT (separate)\n\n' if lease else '## GET/SET mixes\n\n')
+            file.write('| Server | Policy | Mix | Clients | Runs | ops/s min / median / max | p50 / p95 / p99 µs (median) | Steady / peak RSS bytes |\n|---|---|---|---:|---:|---:|---:|---:|\n')
+            for (server_name, policy, mix, clients), rows in sorted(groups.items()):
+                if (mix == 'lease_wait') != lease: continue
+                median = lambda field: statistics.median(row[field] for row in rows)
+                throughput = [row['ops_s'] for row in rows]
+                file.write(f'| {server_name} | {policy} | {mix} | {clients} | {len(rows)} | {min(throughput):.0f} / {statistics.median(throughput):.0f} / {max(throughput):.0f} | {median("p50_us"):.1f} / {median("p95_us"):.1f} / {median("p99_us"):.1f} | {median("rss_bytes"):.0f} / {max(row["peak_rss_bytes"] for row in rows)} |\n')
+            file.write('\n')
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--ops-per-client', type=int, default=100)
-    ap.add_argument('--runs', type=int, default=3)
+    ap.add_argument('--ops-per-client', type=int, default=500)
+    ap.add_argument('--warmup-ops', type=int, default=50)
+    ap.add_argument('--rounds', type=int, default=5)
+    ap.add_argument('--cooldown-s', type=float, default=2.0)
+    ap.add_argument('--clients', default='1,4,8,16,32,64')
+    ap.add_argument('--cpu-set')
+    ap.add_argument('--servers', default='eia-lru,eia-gdsf,eia-adaptive,redis,valkey,memcached')
     ap.add_argument('--max-bytes', type=int, default=4 * 1024 * 1024)
-    ap.add_argument('--levels', default='1,4,8,16,32,64')
+    ap.add_argument('--raw-csv', default='tcp-raw.csv')
+    ap.add_argument('--summary-md', default='tcp-summary.md')
     args = ap.parse_args()
-    levels = [int(x) for x in args.levels.split(',')]
-    if args.ops_per_client < 1 or args.runs < 1 or any(x < 1 for x in levels): ap.error('positive values required')
-    available = [x for x in ('redis-server', 'valkey-server', 'memcached') if shutil.which(x)]
-    print('external_servers=' + (','.join(available) or 'none'), file=sys.stderr)
-    writer = csv.writer(sys.stdout, lineterminator='\n')
-    writer.writerow(('server','policy','mix','clients','runs','ops_per_client','throughput_min','throughput_median','throughput_max','p50_us_median','p95_us_median','p99_us_median','rss_steady_bytes_median','rss_peak_bytes'))
-    for kind, policy in [('eia', 'lru'), ('eia', 'gdsf'), ('eia', 'adaptive')] + [(x, 'allkeys-lru' if x != 'memcached' else 'default') for x in available]:
-        with server(kind, policy, args.max_bytes) as (port, pid):
-            for mix_name, mix in list(MIXES.items()) + ([('lease_wait', 0)] if kind == 'eia' else []):
-                for clients in levels:
-                    rows = measure(port, pid, kind, mix, clients, args.ops_per_client, args.runs, mix_name == 'lease_wait')
-                    throughput = [r[0] for r in rows]
-                    median = lambda index: statistics.median(r[index] for r in rows)
-                    writer.writerow((kind, policy, mix_name, clients, args.runs, args.ops_per_client, round(min(throughput)), round(statistics.median(throughput)), round(max(throughput)), round(median(1), 1), round(median(2), 1), round(median(3), 1), int(median(4)), max(r[5] for r in rows)))
-                    sys.stdout.flush()
+    clients = [int(x) for x in args.clients.split(',')]
+    if args.ops_per_client < 1 or args.warmup_ops < 0 or args.rounds < 1 or args.cooldown_s < 0 or any(x < 1 for x in clients):
+        ap.error('invalid run settings')
+    if args.cpu_set and not shutil.which('taskset'): ap.error('--cpu-set requires taskset')
+    servers = []
+    names = {'eia-lru': ('eia','lru'), 'eia-gdsf': ('eia','gdsf'), 'eia-adaptive': ('eia','adaptive'), 'redis': ('redis-server','allkeys-lru'), 'valkey': ('valkey-server','allkeys-lru'), 'memcached': ('memcached','default')}
+    for name in args.servers.split(','):
+        if name not in names: ap.error(f'unknown server: {name}')
+        kind, policy = names[name]
+        binary = 'target/release/eia' if kind == 'eia' else kind
+        if not shutil.which(binary) and not os.path.isfile(binary):
+            print(f'SKIP {name}: {binary} not installed', file=sys.stderr)
+        else: servers.append((name, kind, policy))
+    if not servers: ap.error('no requested server is available')
+    original_affinity = os.sched_getaffinity(0) if args.cpu_set else None
+    if args.cpu_set:
+        os.sched_setaffinity(0, {int(x) for x in args.cpu_set.split(',')})
+    raw = []
+    try:
+        for round_number in range(1, args.rounds + 1):
+            rotated = servers[(round_number - 1) % len(servers):] + servers[:(round_number - 1) % len(servers)]
+            for mix_name, mix in MIXES.items():
+                for count in clients:
+                    for name, kind, policy in rotated:
+                        with server(kind, policy, args.max_bytes, args.cpu_set) as (port, pid):
+                            sample = measure(port, pid, kind, mix, count, args.ops_per_client, args.warmup_ops)
+                        raw.append(dict(round=round_number, server=name, policy=policy, mix=mix_name, clients=count, ops_per_client=args.ops_per_client, ops_s=round(sample[0], 2), p50_us=round(sample[1], 2), p95_us=round(sample[2], 2), p99_us=round(sample[3], 2), rss_bytes=sample[4], peak_rss_bytes=sample[5]))
+                        print(f'round={round_number} mix={mix_name} clients={count} server={name} ops_s={sample[0]:.0f}', file=sys.stderr)
+                        time.sleep(args.cooldown_s)
+            for count in clients:
+                for name, kind, policy in rotated:
+                    if kind != 'eia': continue
+                    with server(kind, policy, args.max_bytes, args.cpu_set) as (port, pid):
+                        sample = measure(port, pid, kind, 0, count, args.ops_per_client, args.warmup_ops, True)
+                    raw.append(dict(round=round_number, server=name, policy=policy, mix='lease_wait', clients=count, ops_per_client=args.ops_per_client, ops_s=round(sample[0], 2), p50_us=round(sample[1], 2), p95_us=round(sample[2], 2), p99_us=round(sample[3], 2), rss_bytes=sample[4], peak_rss_bytes=sample[5]))
+                    time.sleep(args.cooldown_s)
+    finally:
+        if original_affinity is not None: os.sched_setaffinity(0, original_affinity)
+        os.makedirs(os.path.dirname(os.path.abspath(args.raw_csv)), exist_ok=True)
+        with open(args.raw_csv, 'w', newline='') as file:
+            writer = csv.DictWriter(file, fieldnames=['round','server','policy','mix','clients','ops_per_client','ops_s','p50_us','p95_us','p99_us','rss_bytes','peak_rss_bytes'], lineterminator='\n')
+            writer.writeheader(); writer.writerows(raw)
+        summary(raw, args.summary_md)
 if __name__ == '__main__': main()
