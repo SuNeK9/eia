@@ -49,6 +49,27 @@ On the 100k LLM trace, GDSF-f1 cut estimated recomputation cost by **59.31%** ve
 
 Adaptive cost **2.07% more** than LRU on the uniform shifting workload and **14.92% more** in the last 50k reads of the phase-change trace. Adaptive also used more CPU time and metadata than the direct-cache baselines. The Shadow and adaptive columns report separate logical estimates outside the production limit. Add them to estimate the total simulation overhead in bytes.
 
+## CI benchmark snapshots
+
+Two completed runs on shared four-vCPU VMs used five samples per configuration and 200,000 requests per P=16 sample. These are **within-run comparisons**; different Xeon and EPYC CPU models mean differences between the columns do not establish a speedup. Full methods, distributions, and caveats are in [BENCHMARKS.md](docs/BENCHMARKS.md).
+
+| 64-client GET, P=16 median ops/s | Run #7 · Xeon 6975P-C | 2026-12-27 · AMD EPYC 9V74 |
+|---|---:|---:|
+| EIA LRU | 414,079 | 589,970 |
+| EIA GDSF | 374,532 | 571,429 |
+| EIA Adaptive | 149,031 | 243,013 |
+| Memcached | 676,977 | 304,829 |
+| Valkey | 1,834,862 | 1,324,503 |
+| Redis | 1,869,159 | 1,333,333 |
+
+Within the Xeon and EPYC runs respectively, LRU was **2.78× / 2.43×** faster than Adaptive, and Redis was **4.51× / 2.26×** faster than EIA LRU. Valkey also led EIA in both runs; Memcached led EIA LRU on Xeon but trailed it on EPYC. Memcached used a separate ASCII client and different memory accounting, so its row is not an apples-to-apples RESP2 comparison.
+
+On a **synthetic assumed-cost** eviction trace, GDSF had **64.9% hits / 24,531,900 µUSD** estimated recomputation cost, LRU **51.7% / 49,207,800 µUSD**, and Adaptive **63.9% / 26,521,000 µUSD**. GDSF's assumed cost was **50.1% lower** than LRU's; this is not measured cash savings. Memcached had higher throughput than EIA on this trace (**36,257 ops/s** on Xeon; **22,720 ops/s** on EPYC), with no dollar cost assigned.
+
+On the **real Wikimedia 2019 `cache-t-15.gz` 500,000-request replay**, direct LFU reached **26.886%** hits at the 10% byte cap, versus **23.386%** for LRU, GDSF-f1, and strictly cost-only Adaptive. Unpriced traffic gives Adaptive no positive economic signal; it does not invent a unit cost. A separate TTFB sensitivity replay uses response time as a latency proxy. It lacks `X-Cache` hit/miss flags and is **neither verified origin recomputation cost nor USD**.
+
+In the controlled lease lifecycle, **320 baseline fills became 20 leased fills**: 300 fewer measured fills, or **3,000,000 µUSD at an assumed 10,000 µUSD/fill**. There were **20 contended lease commits**, zero stale-token errors, and zero leftover active leases. The roughly **23 million µUSD** v1 `stampede_avoided_micro_usd` counter is a separate, retry-inclusive **WAIT-reply-weighted estimate**, not the measured fill difference.
+
 ## Why hit rate can mislead
 
 These are **synthetic, deterministic 20,000-operation traces** with a 16-entry cache. Elapsed times come from one run; the generator, full 400-operation results, and Criterion timings are in [BENCHMARKS.md](docs/BENCHMARKS.md).
