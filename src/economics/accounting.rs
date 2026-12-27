@@ -10,6 +10,9 @@ pub struct CostStats {
     pub stampede_avoided_micro_usd: u128,
     /// Counts WAIT replies, not unique client identities.
     pub coalesced_waits: u64,
+    /// Successful lease commits that saw at least one WAIT reply, not unique
+    /// clients or measured prevented fills.
+    pub contended_lease_commits: u64,
     /// Counts acquisitions refused because no RESP2-safe token was left.
     pub lease_token_refusals: u64,
     pub production_bytes: usize,

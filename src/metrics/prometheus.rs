@@ -64,6 +64,11 @@ pub fn render(state: &DynState) -> String {
             stats.coalesced_waits.to_string(),
         ),
         (
+            "eia_contended_lease_commits_total",
+            "counter",
+            stats.contended_lease_commits.to_string(),
+        ),
+        (
             "eia_lease_token_refusals_total",
             "counter",
             stats.lease_token_refusals.to_string(),

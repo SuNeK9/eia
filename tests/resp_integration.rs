@@ -641,6 +641,7 @@ async fn metrics_endpoint_status_content_type_values_and_404() {
         "eia_eviction_savings_micro_usd",
         "eia_stampede_avoided_micro_usd_total",
         "eia_coalesced_waits_total",
+        "eia_contended_lease_commits_total",
         "eia_lease_token_refusals_total",
         "eia_evictions_total",
         "eia_expirations_total",
@@ -658,6 +659,19 @@ async fn metrics_endpoint_status_content_type_values_and_404() {
     assert!(body.contains("eia_production_cost_micro_usd_total 7\n"));
     assert!(body.contains("eia_stampede_avoided_micro_usd_total 7\n"));
     assert!(body.contains("eia_coalesced_waits_total 1\n"));
+    assert!(body.contains("# TYPE eia_contended_lease_commits_total counter\n"));
+    assert!(body.contains("eia_contended_lease_commits_total 1\n"));
+    assert_eq!(
+        json(c.call(&["COST.STATS"]).await)["contended_lease_commits"],
+        1
+    );
+    assert_eq!(c.call(&["COST.STATS", "RESET"]).await, Frame::simple("OK"));
+    assert_eq!(
+        json(c.call(&["COST.STATS"]).await)["contended_lease_commits"],
+        0
+    );
+    let reset_metrics = http(addr, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(reset_metrics.contains("eia_contended_lease_commits_total 0\n"));
     assert!(body.contains("eia_lease_token_refusals_total 0\n"));
     assert!(body.contains("eia_entries_current 1\n"));
     assert!(body.contains("eia_memory_bytes_current 66\n"));

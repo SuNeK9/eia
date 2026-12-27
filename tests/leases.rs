@@ -36,6 +36,69 @@ fn token(result: AcquireResult) -> u64 {
 }
 
 #[test]
+fn retries_preserve_v1_wait_accounting_but_count_one_contended_commit() {
+    let now = Instant::now();
+    let mut s = state(3, 1000, 100);
+    let winning_token = token(s.acquire(b("contended"), None, now).unwrap());
+    // No request ID exists: these five calls model one waiter retrying.
+    for _ in 0..5 {
+        assert_eq!(
+            s.acquire(b("contended"), None, now).unwrap(),
+            AcquireResult::Wait { retry_ms: 17 }
+        );
+    }
+    assert_eq!(s.stats().coalesced_waits, 5);
+    assert_eq!(s.stats().contended_lease_commits, 0);
+    assert!(
+        s.commit(
+            b("contended"),
+            winning_token + 1,
+            b("bad"),
+            cost(10),
+            None,
+            now
+        )
+        .is_err()
+    );
+    assert_eq!(s.stats().contended_lease_commits, 0);
+    s.commit(
+        b("contended"),
+        winning_token,
+        b("value"),
+        cost(10),
+        None,
+        now + Duration::from_millis(1),
+    )
+    .unwrap();
+    assert_eq!(s.stats().stampede_avoided_micro_usd, 50);
+    assert_eq!(s.stats().contended_lease_commits, 1);
+
+    let uncontended = token(s.acquire(b("uncontended"), None, now).unwrap());
+    s.commit(
+        b("uncontended"),
+        uncontended,
+        b("value"),
+        cost(10),
+        None,
+        now + Duration::from_millis(1),
+    )
+    .unwrap();
+    assert_eq!(s.stats().contended_lease_commits, 1);
+    let abandoned = token(s.acquire(b("abandoned"), None, now).unwrap());
+    assert!(matches!(
+        s.acquire(b("abandoned"), None, now).unwrap(),
+        AcquireResult::Wait { .. }
+    ));
+    s.release(b"abandoned", abandoned, now).unwrap();
+    assert_eq!(s.stats().contended_lease_commits, 1);
+    s.reset_stats();
+    assert_eq!(s.stats().coalesced_waits, 0);
+    assert_eq!(s.stats().stampede_avoided_micro_usd, 0);
+    assert_eq!(s.stats().contended_lease_commits, 0);
+    assert_eq!(s.cache().entry_count(), 2);
+}
+
+#[test]
 fn acquire_wait_status_commit_and_stampede_accounting() {
     let now = Instant::now();
     let mut s = state(2, 1000, 100);

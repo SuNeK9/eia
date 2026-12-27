@@ -389,6 +389,10 @@ impl<P: EvictionPolicy> ServerState<P> {
             .stats
             .stampede_avoided_micro_usd
             .saturating_add((active.coalesced_waits as u128).saturating_mul(cost as u128));
+        if active.coalesced_waits > 0 {
+            self.stats.contended_lease_commits =
+                self.stats.contended_lease_commits.saturating_add(1);
+        }
         Ok(evicted)
     }
     pub fn release(&mut self, key: &[u8], token: u64, now: Instant) -> Result<(), StateError> {

@@ -49,6 +49,7 @@ pub fn current_json(stats: &CostStats, policy: &str) -> Value {
         "stampede_avoided_micro_usd": stats.stampede_avoided_micro_usd,
         "stampede_avoided_usd": usd(stats.stampede_avoided_micro_usd),
         "coalesced_waits": stats.coalesced_waits,
+        "contended_lease_commits": stats.contended_lease_commits,
         "lease_token_refusals": stats.lease_token_refusals,
         "memory_bytes": stats.production_bytes,
         "shadow_metadata_bytes": stats.shadow_metadata_bytes

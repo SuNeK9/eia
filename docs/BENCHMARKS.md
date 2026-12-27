@@ -1,6 +1,6 @@
 # EIA benchmarks
 
-## Run #3 harness (measurement only; no GitHub results yet)
+## Four-track manual benchmark harness
 
 The manual workflow now separates four measurements. Trigger **Actions → Manual benchmarks → Run workflow** on the branch containing this harness. Default inputs: `rounds=5`, `raw_requests=5000`, `eviction_ops=20000`, `include_external=true`, `run_public_trace=false`, `real_trace_url=''`, `max_trace_ops=500000`. The runner is `ubuntu-24.04` with a 90-minute job limit. Artifacts contain per-run CSV, Markdown summaries, environment/tool versions, and logs. A failed public trace download/conversion is logged as **SKIPPED** without fabricating rows. GitHub-hosted VMs are shared; results are same-job snapshots, not dedicated bare-metal throughput claims. **No successful Run #3 performance measurements are documented yet.**
 
@@ -27,7 +27,15 @@ python3 scripts/bench/trace_adapter.py /path/to/cluster52.0.zst /tmp/eia-twitter
 python3 scripts/bench/public_trace.py /path/to/cluster52.0.zst --max-ops 500000 --output-dir /tmp/eia-twitter-results
 ```
 
-**Track 4:** Each EIA-only burst first runs an uncoalesced concurrent GET→10 ms simulated fill→SET baseline, deletes the key, then runs concurrent `CACHE.LEASE.ACQUIRE`→`WAIT`/retry or `LEASE`→10 ms fill→`COMMIT`. It records actual baseline/lease fills, their difference, unique waited requests, WAIT reply count, end-to-end p50/p95/p99, `stampede_avoided_micro_usd`, and checks that `CACHE.LEASE.STATUS` has no active lease after every cycle. A WAIT reply count is **not** a count of unique clients or actual prevented fills; financial lease accounting remains separate from eviction savings. The fill delay occurs in clients, outside the server mutex. There is no equivalent fencing lease in Redis/Valkey/Memcached, so no external lease row is made.
+**Track 4:** Each EIA-only burst first runs an uncoalesced concurrent GET→10 ms simulated fill→SET baseline, deletes the key, then runs concurrent `CACHE.LEASE.ACQUIRE`→`WAIT`/retry or `LEASE`→10 ms fill→`COMMIT`. It records actual baseline/lease fills, their difference, unique waited requests, WAIT reply count, end-to-end p50/p95/p99, `stampede_avoided_micro_usd`, and checks that `CACHE.LEASE.STATUS` has no active lease after every cycle. **`stampede_avoided_micro_usd` is a retry-inclusive WAIT-reply-weighted estimate, not measured prevented fill expenditure.** The additive `contended_lease_commits` counter counts committed lease epochs with at least one WAIT, not clients or prevented fills. Financial lease accounting remains separate from eviction savings. The fill delay occurs in clients, outside the server mutex. There is no equivalent fencing lease in Redis/Valkey/Memcached, so no external lease row is made.
+
+In [successful manual Run #4](https://github.com/shayen71421/eia/actions/runs/52050618549), each of five controlled rounds used 20 bursts × 16 clients at an assumed 10,000 µUSD per fill. The measured baseline-minus-lease fill difference is shown **side by side** with the preserved v1 WAIT-weighted counter; these are distinct quantities, and neither establishes realized cash savings. The new `contended_lease_commits` field did not exist in that run and is not retroactively reported.
+
+| EIA policy | Actual baseline fills | Actual lease fills | Fewer actual fills | Assumed cost of that difference | Median WAIT replies | Median v1 `stampede_avoided_micro_usd` |
+|---|---:|---:|---:|---:|---:|---:|
+| LRU | 320 | 20 | 300 | 3,000,000 µUSD | 2,240 | 22,400,000 µUSD |
+| GDSF | 320 | 20 | 300 | 3,000,000 µUSD | 2,234 | 22,340,000 µUSD |
+| Adaptive | 320 | 20 | 300 | 3,000,000 µUSD | 2,245 | 22,450,000 µUSD |
 
 Local smoke checks confirmed all four tracks run. With 300 timed synthetic eviction-pressure requests, 64 KiB EIA caps produced 245 LRU, 114 GDSF, and 245 Adaptive evictions (one run only; not a comparative result). A separate 20,000-request EIA-only check at the default 2 MiB cap produced 9,661 LRU, 4,640 GDSF, and 4,633 Adaptive evictions; this confirms sustained pressure. A tiny pipelined raw smoke showed EIA P=16 throughput far below P=1; its cause has **not** been isolated, and the full Run #3 samples and CPU counters should guide follow-up. These local smoke values are not GitHub Run #3 measurements.
 
