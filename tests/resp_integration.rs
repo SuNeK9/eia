@@ -260,6 +260,43 @@ async fn fragmented_pipelined_and_binary_bulk_requests() {
 }
 
 #[tokio::test]
+async fn pipelined_mixed_replies_keep_order_across_partial_reads() {
+    let server = start(10, 1000).await;
+    let mut client = Client::connect(server.addr).await;
+    let mut first = encode(&command(&["SET", "item", "value"]));
+    first.extend(encode(&command(&["GET", "item"])));
+    first.extend(encode(&command(&["SET", "bad", "value", "EX", "0"])));
+    let ping = encode(&command(&["PING"]));
+    let split = ping.len() - 2;
+    first.extend_from_slice(&ping[..split]);
+    client.raw(&first).await;
+
+    assert_eq!(client.read().await, Frame::simple("OK"));
+    assert_eq!(client.read().await, b("value"));
+    error(client.read().await);
+
+    let mut rest = ping[split..].to_vec();
+    for _ in 0..64 {
+        rest.extend(encode(&command(&["PING", "burst"])));
+    }
+    rest.extend(encode(&command(&["DEL", "item"])));
+    rest.extend(encode(&command(&["GET", "item"])));
+    rest.extend(encode(&command(&["QUIT"])));
+    rest.extend(encode(&command(&["PING", "after-quit"])));
+    client.raw(&rest).await;
+
+    assert_eq!(client.read().await, Frame::simple("PONG"));
+    for _ in 0..64 {
+        assert_eq!(client.read().await, b("burst"));
+    }
+    assert_eq!(client.read().await, Frame::Integer(1));
+    assert_eq!(client.read().await, Frame::Bulk(None));
+    assert_eq!(client.read().await, Frame::simple("OK"));
+    let mut tail = [0; 1];
+    assert_eq!(client.stream.read(&mut tail).await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn malformed_and_oversized_frames_return_error_and_close() {
     let server = start(10, 1000).await;
     for raw in [

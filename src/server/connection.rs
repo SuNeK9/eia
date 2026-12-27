@@ -15,6 +15,8 @@ pub async fn handle_connection<P: EvictionPolicy + Send + 'static>(
     state: Arc<Mutex<ServerState<P>>>,
     policy: String,
 ) -> io::Result<()> {
+    // Each RESP reply is written separately; avoid delayed ACK/Nagle stalls.
+    stream.set_nodelay(true)?;
     let mut buffer = BytesMut::with_capacity(4096);
     loop {
         loop {
