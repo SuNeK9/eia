@@ -10,7 +10,7 @@ on:
       raw_requests:
         description: Total requests per native raw throughput sample
         type: string
-        default: '5000'
+        default: '20000'
       eviction_ops:
         description: Timed logical requests per eviction pressure sample
         type: string
@@ -24,11 +24,19 @@ on:
         type: boolean
         default: false
       real_trace_url:
-        description: Plain or .zst Twitter cache-trace CSV URL (required when enabled)
+        description: Public trace URL (default Wikimedia 2019 cache-t-15.gz)
         type: string
-        default: ''
-      max_trace_ops:
-        description: Maximum kept GET/GETS records from the public trace
+        default: 'https://analytics.wikimedia.org/published/datasets/caching/2019/text/cache-t-15.gz'
+      real_trace_format:
+        description: Public trace format
+        type: choice
+        options:
+          - wikimedia-2019-text
+          - twitter-csv
+          - eia-csv
+        default: wikimedia-2019-text
+      real_trace_max_ops:
+        description: Maximum kept read records from the public trace
         type: string
         default: '500000'
 
@@ -129,21 +137,39 @@ jobs:
         run: |
           python3 scripts/bench/public_trace.py benches/twitter_sample_synthetic.csv \
             --synthetic-smoke --output-dir bench-out/trace-smoke > bench-out/trace-smoke.log
+          python3 scripts/bench/public_trace.py benches/wikimedia_sample_synthetic.tsv \
+            --format wikimedia-2019-text --ttfb-proxy --synthetic-smoke \
+            --output-dir bench-out/wikimedia-smoke > bench-out/wikimedia-smoke.log
       - name: Track 3 — optional public trace
         if: inputs.run_public_trace
         shell: bash
         env:
           TRACE_URL: ${{ inputs.real_trace_url }}
-          MAX_TRACE_OPS: ${{ inputs.max_trace_ops }}
+          TRACE_FORMAT: ${{ inputs.real_trace_format }}
+          MAX_TRACE_OPS: ${{ inputs.real_trace_max_ops }}
         run: |
-          if [[ -z "$TRACE_URL" ]]; then
-            echo 'SKIPPED: run_public_trace=true but real_trace_url is empty' | tee bench-out/public-trace-skip.txt
-          elif ! python3 scripts/bench/public_trace.py "$TRACE_URL" \
-            --max-ops "$MAX_TRACE_OPS" --output-dir bench-out/public-trace \
+          trace_dir=$(mktemp -d /tmp/eia-public-trace.XXXXXX)
+          trap 'rm -rf "$trace_dir"' EXIT
+          case "$TRACE_URL" in
+            *.gz) suffix=.gz ;;
+            *.zst) suffix=.zst ;;
+            *) suffix=.csv ;;
+          esac
+          trace_file="$trace_dir/source$suffix"
+          if ! python3 scripts/bench/download_trace.py "$TRACE_URL" "$trace_file" \
+            --metadata bench-out/public-trace-download.json \
+            > bench-out/public-trace-download.log 2> bench-out/public-trace-error.log; then
+            echo 'SKIPPED: public trace download failed; exact reason:' | tee bench-out/public-trace-skip.txt
+            cat bench-out/public-trace-error.log | tee -a bench-out/public-trace-skip.txt
+          elif ! python3 scripts/bench/public_trace.py "$trace_file" \
+            --format "$TRACE_FORMAT" --real-trace --max-ops "$MAX_TRACE_OPS" \
+            --download-metadata bench-out/public-trace-download.json \
+            --output-dir bench-out/public-trace \
             > bench-out/public-trace.log 2> bench-out/public-trace-error.log; then
             echo 'SKIPPED: public trace conversion/replay failed; exact reason:' | tee bench-out/public-trace-skip.txt
             cat bench-out/public-trace-error.log | tee -a bench-out/public-trace-skip.txt
           fi
+          rm -f bench-out/public-trace/trace-converted.csv bench-out/public-trace/trace-ttfb-proxy.csv
       - name: Track 4 — EIA stampede lifecycle
         shell: bash
         env:
@@ -164,6 +190,7 @@ jobs:
             cat bench-out/raw-summary.md 2>/dev/null || true
             cat bench-out/eviction-summary.md 2>/dev/null || true
             cat bench-out/trace-smoke/trace-summary.md 2>/dev/null || true
+            cat bench-out/wikimedia-smoke/trace-summary.md 2>/dev/null || true
             if [[ -f bench-out/public-trace-skip.txt ]]; then
               cat bench-out/public-trace-skip.txt
             else

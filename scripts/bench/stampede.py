@@ -77,14 +77,18 @@ def run(args, policy, round_number):
             stats = json.loads(admin.command('COST.STATS'))
             avoided = int(stats['stampede_avoided_micro_usd'])
             coalesced = int(stats['coalesced_waits'])
+            contended = int(stats['contended_lease_commits'])
             if leased_fills != args.cycles or waited_requests < 1 or avoided != coalesced * args.cost_micro_usd:
                 raise RuntimeError(f'inconsistent lease accounting: {leased_fills=} {waited_requests=} '
                                    f'{avoided=} {coalesced=}')
+            if not 0 < contended <= leased_fills or waits != coalesced:
+                raise RuntimeError(f'inconsistent contention counters: {contended=} {waits=} {coalesced=}')
             return dict(round=round_number, policy=policy, clients=args.clients,
                         logical_requests=args.cycles * args.clients,
                         baseline_actual_fills=baseline_fills, leased_actual_fills=leased_fills,
                         duplicate_fills_prevented=baseline_fills - leased_fills,
                         waited_requests=waited_requests, wait_replies=waits,
+                        contended_lease_commits=contended,
                         stampede_avoided_micro_usd=avoided,
                         eviction_savings_micro_usd=stats['eviction_savings_micro_usd'],
                         p50_us=round(quantile(latencies, 50), 2),
@@ -128,10 +132,12 @@ def main():
             out.write('# Track 4 — EIA stampede lifecycle\n\n')
             out.write('Baseline actual fills are measured from concurrent GET→sleep→SET. '
                       'Lease fills are measured from successful GRANT→sleep→COMMIT. '
-                      'Wait replies are distinct from unique waited requests and from actual prevented fills.\n\n')
+                      'Contended lease commits count committed leases with at least one WAIT. '
+                      'WAIT replies are retry-inclusive, distinct from unique waited requests and actual prevented fills. '
+                      'The v1 stampede value is a WAIT-reply-weighted estimate, not prevented expenditure.\n\n')
             out.write('| Policy | Runs | Logical requests | Baseline / lease fills | Duplicate fills prevented | '
-                      'Waited requests / WAIT replies | Avoided µUSD | median p50/p95/p99 µs |\n')
-            out.write('|---|---:|---:|---:|---:|---:|---:|---:|\n')
+                      'Waited requests / WAIT replies | Contended commits | v1 WAIT-weighted estimate µUSD | median p50/p95/p99 µs |\n')
+            out.write('|---|---:|---:|---:|---:|---:|---:|---:|---:|\n')
             for policy in ('lru', 'gdsf', 'adaptive'):
                 subset = [r for r in rows if r['policy'] == policy]
                 if not subset:
@@ -141,6 +147,7 @@ def main():
                           f'{med("baseline_actual_fills")} / {med("leased_actual_fills")} | '
                           f'{med("duplicate_fills_prevented")} | '
                           f'{med("waited_requests")} / {med("wait_replies")} | '
+                          f'{med("contended_lease_commits")} | '
                           f'{med("stampede_avoided_micro_usd")} | '
                           f'{med("p50_us"):.1f}/{med("p95_us"):.1f}/{med("p99_us"):.1f} |\n')
 

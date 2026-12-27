@@ -297,6 +297,61 @@ async fn pipelined_mixed_replies_keep_order_across_partial_reads() {
 }
 
 #[tokio::test]
+async fn pipelined_five_thousand_replies_flush_before_quit() {
+    let server = start(10, 1000).await;
+    let mut client = Client::connect(server.addr).await;
+    let mut requests = Vec::new();
+    for index in 0..5_000 {
+        if index % 100 == 0 {
+            requests.extend(encode(&command(&["UNKNOWN_COMMAND"])));
+        } else {
+            requests.extend(encode(&command(&["PING"])));
+        }
+    }
+    let quit = encode(&command(&["QUIT"]));
+    let split = quit.len() - 1;
+    requests.extend_from_slice(&quit[..split]);
+    client.raw(&requests).await;
+    client.raw(&quit[split..]).await;
+    for index in 0..5_000 {
+        if index % 100 == 0 {
+            error(client.read().await);
+        } else {
+            assert_eq!(client.read().await, Frame::simple("PONG"));
+        }
+    }
+    assert_eq!(client.read().await, Frame::simple("OK"));
+    let mut tail = [0; 1];
+    assert_eq!(client.stream.read(&mut tail).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn oversized_single_reply_preserves_order_across_batch_flush() {
+    let server = start(10, 512 * 1024).await;
+    let mut client = Client::connect(server.addr).await;
+    let value = Bytes::from(vec![b'x'; 70 * 1024]);
+    client
+        .write(Frame::Array(vec![
+            b("SET"),
+            b("large"),
+            Frame::bulk(value.clone()),
+        ]))
+        .await;
+    assert_eq!(client.read().await, Frame::simple("OK"));
+    let mut requests = encode(&command(&["PING"]));
+    requests.extend(encode(&command(&["GET", "large"])));
+    requests.extend(encode(&command(&["PING", "after"])));
+    requests.extend(encode(&command(&["QUIT"])));
+    client.raw(&requests).await;
+    assert_eq!(client.read().await, Frame::simple("PONG"));
+    assert_eq!(client.read().await, Frame::Bulk(Some(value)));
+    assert_eq!(client.read().await, b("after"));
+    assert_eq!(client.read().await, Frame::simple("OK"));
+    let mut tail = [0; 1];
+    assert_eq!(client.stream.read(&mut tail).await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn malformed_and_oversized_frames_return_error_and_close() {
     let server = start(10, 1000).await;
     for raw in [

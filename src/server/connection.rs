@@ -9,15 +9,26 @@ use tokio::net::TcpStream;
 
 // Two maximum-sized arguments (key and value), plus framing and options.
 const MAX_REQUEST_LEN: usize = 2 * MAX_BULK_LEN + 1024 * 1024;
+// A single larger reply is written directly, leaving the reusable batch bounded.
+const MAX_REPLY_BATCH_LEN: usize = 64 * 1024;
+
+async fn flush_replies(stream: &mut TcpStream, replies: &mut Vec<u8>) -> io::Result<()> {
+    if !replies.is_empty() {
+        stream.write_all(replies).await?;
+        replies.clear();
+    }
+    Ok(())
+}
 
 pub async fn handle_connection<P: EvictionPolicy + Send + 'static>(
     mut stream: TcpStream,
     state: Arc<Mutex<ServerState<P>>>,
     policy: String,
 ) -> io::Result<()> {
-    // Each RESP reply is written separately; avoid delayed ACK/Nagle stalls.
+    // Keep latency low for a single request even when there is no batch to send.
     stream.set_nodelay(true)?;
     let mut buffer = BytesMut::with_capacity(4096);
+    let mut replies = Vec::with_capacity(4096);
     loop {
         loop {
             match parse_frame(&buffer) {
@@ -30,14 +41,31 @@ pub async fn handle_connection<P: EvictionPolicy + Send + 'static>(
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         protocol::run(&mut *guard, request, &policy)
                     };
-                    // Reports are formatted here, after the state lock is released.
-                    stream.write_all(&encode(&reply.into_frame())).await?;
+                    // Encoding and I/O happen after releasing the state lock.
+                    let encoded = encode(&reply.into_frame());
+                    if encoded.len() > MAX_REPLY_BATCH_LEN {
+                        flush_replies(&mut stream, &mut replies).await?;
+                        stream.write_all(&encoded).await?;
+                        if quit {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    if replies.len().saturating_add(encoded.len()) > MAX_REPLY_BATCH_LEN {
+                        flush_replies(&mut stream, &mut replies).await?;
+                    }
+                    replies.extend_from_slice(&encoded);
+                    if replies.len() >= MAX_REPLY_BATCH_LEN {
+                        flush_replies(&mut stream, &mut replies).await?;
+                    }
                     if quit {
+                        flush_replies(&mut stream, &mut replies).await?;
                         return Ok(());
                     }
                 }
                 Ok(None) => break,
                 Err(error) => {
+                    flush_replies(&mut stream, &mut replies).await?;
                     stream
                         .write_all(&encode(&Frame::err(format!("ERR {error}"))))
                         .await?;
@@ -45,6 +73,7 @@ pub async fn handle_connection<P: EvictionPolicy + Send + 'static>(
                 }
             }
         }
+        flush_replies(&mut stream, &mut replies).await?;
         if buffer.len() == MAX_REQUEST_LEN {
             stream
                 .write_all(&encode(&Frame::err("ERR request exceeds size limit")))

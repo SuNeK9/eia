@@ -2,17 +2,20 @@
 
 ## Four-track manual benchmark harness
 
-The manual workflow now separates four measurements. Trigger **Actions → Manual benchmarks → Run workflow** on the branch containing this harness. Default inputs: `rounds=5`, `raw_requests=5000`, `eviction_ops=20000`, `include_external=true`, `run_public_trace=false`, `real_trace_url=''`, `max_trace_ops=500000`. The runner is `ubuntu-24.04` with a 90-minute job limit. Artifacts contain per-run CSV, Markdown summaries, environment/tool versions, and logs. A failed public trace download/conversion is logged as **SKIPPED** without fabricating rows. GitHub-hosted VMs are shared; results are same-job snapshots, not dedicated bare-metal throughput claims. **No successful Run #3 performance measurements are documented yet.**
+The manual workflow separates four measurements. Trigger **Actions → Manual benchmarks → Run workflow** on the branch containing this harness. Default inputs: `rounds=5`, `raw_requests=20000`, `eviction_ops=20000`, `include_external=true`, `run_public_trace=false`, `real_trace_url=https://analytics.wikimedia.org/published/datasets/caching/2019/text/cache-t-15.gz`, `real_trace_format=wikimedia-2019-text`, `real_trace_max_ops=500000`. The runner is `ubuntu-24.04` with a 90-minute job limit. Artifacts contain per-run CSV, Markdown summaries, environment/tool versions, and logs; downloaded datasets and converted request rows stay out of the artifact. A failed public trace download/conversion is logged as **SKIPPED** without fabricating rows. GitHub-hosted VMs are shared; results are same-job snapshots, not dedicated bare-metal throughput claims.
 
 The first Run #3 attempt stopped during the first raw warmup: Ubuntu's `redis-benchmark 7.0.15` rejected `--seed`, which the local 8.0.6 client supports. No timed raw sample was completed, so that attempt supplies no performance comparison. The runner now probes `--help`, omits `--seed` on older clients, and prints the RNG mode in the log.
+
+For Run #6 select `rounds=5`, `raw_requests=20000`, `eviction_ops=20000`, `include_external=true`, `run_public_trace=true`, `real_trace_format=wikimedia-2019-text`, `real_trace_url=https://analytics.wikimedia.org/published/datasets/caching/2019/text/cache-t-15.gz`, and `real_trace_max_ops=500000`. The workflow always runs the tiny synthetic Twitter and Wikimedia format checks separately. A real-trace table appears only after a successful public download and replay; the archive is removed from `/tmp` before the job ends.
 
 Build once and run each track locally from the repository root:
 
 ```sh
 cargo build --release --locked
-python3 scripts/bench/raw_throughput.py --rounds 5 --clients 1,16,64 --pipelines 1,16 --requests 5000 --warmup-requests 1000 --servers eia-lru,eia-gdsf,eia-adaptive,redis,valkey,memcached --raw-csv /tmp/eia-raw.csv --summary-md /tmp/eia-raw.md
+python3 scripts/bench/raw_throughput.py --rounds 5 --clients 1,16,64 --pipelines 1,16 --requests 20000 --warmup-requests 1000 --servers eia-lru,eia-gdsf,eia-adaptive,redis,valkey,memcached --raw-csv /tmp/eia-raw.csv --summary-md /tmp/eia-raw.md
 python3 scripts/bench/eviction_pressure.py --rounds 5 --ops 20000 --warmup-ops 2000 --keyspace 10000 --max-bytes 2097152 --servers eia-lru,eia-gdsf,eia-adaptive,redis,valkey,memcached --raw-csv /tmp/eia-pressure.csv --summary-md /tmp/eia-pressure.md
 python3 scripts/bench/public_trace.py benches/twitter_sample_synthetic.csv --synthetic-smoke --output-dir /tmp/eia-trace-smoke
+python3 scripts/bench/public_trace.py benches/wikimedia_sample_synthetic.tsv --format wikimedia-2019-text --ttfb-proxy --synthetic-smoke --output-dir /tmp/eia-wikimedia-smoke
 python3 scripts/bench/stampede.py --rounds 5 --clients 16 --cycles 20 --fill-ms 10 --raw-csv /tmp/eia-stampede.csv --summary-md /tmp/eia-stampede.md
 ```
 
@@ -20,14 +23,17 @@ python3 scripts/bench/stampede.py --rounds 5 --clients 16 --cycles 20 --fill-ms 
 
 **Track 2:** A deterministic synthetic Zipf α=1.1 read/fill trace has a 20% uniform cold tail, a halfway phase shift, 10,000 keys, and 64 B/16 KiB values under a 2 MiB nominal cap. A logical operation is GET, followed by SET on miss; its timed latency includes the fill SET. Warmup is excluded and stats are reset or differenced. The cost assumptions are **10,000 µUSD per 64 B object and 100 µUSD per 16 KiB object**; only EIA rows show their integer assumed recomputation cost, independently checked against `COST.STATS`. External rows report hit/byte-hit rate, eviction, RSS and timing, **no dollars**. Expirations are zero by design because this workload has no TTL. Redis/Valkey use `allkeys-lru`; Memcached uses its default slab policy. Nominal byte caps have different server accounting boundaries. The workload is synthetic and makes no production savings claim.
 
-**Track 3:** [Twitter's cache-trace](https://github.com/twitter/cache-trace) describes seven headerless CSV columns: `timestamp` (seconds), anonymized key, key size, value size, client ID, operation, TTL. The released data/documentation carry [CC-BY-4.0](https://github.com/twitter/cache-trace/blob/master/LICENSE); attribute the source if publishing a result. `trace_adapter.py` streams plain CSV or `.zst` (`zstd` executable required), retains GET/GETS, logs kept/skipped counts, and emits the local trace schema. This is deliberately a **read-only projection**: SET/DELETE effects are skipped and the replay fills every miss, so it does not reproduce the complete production cache state. The optional URL download is limited to 256 MiB compressed and 500,000 retained reads by default. `public_trace.py` uses hit-rate mode only, at 1%, 5%, and 10% of observed unique-key logical bytes; it labels traces under 1,000 reads as format smoke tests. There are no invented costs. Example with a locally obtained, unbundled trace segment:
+**Track 3:** [Twitter's cache-trace](https://github.com/twitter/cache-trace) describes seven headerless CSV columns: `timestamp` (seconds), anonymized key, key size, value size, client ID, operation, TTL. The released data/documentation carry [CC-BY-4.0](https://github.com/twitter/cache-trace/blob/master/LICENSE); attribute the source if publishing a result. `trace_adapter.py` streams plain CSV or `.zst` (`zstd` executable required), retains GET/GETS, logs kept/skipped counts, and emits the local trace schema. It also streams [Wikimedia's 2019 text `cache-t` archive](https://analytics.wikimedia.org/published/datasets/caching/2019/text/) from plain or `.gz` TSV: `relative_unix`, `hashed_host_path_query`, `response_size`, `time_firstbyte`. The converter accepts a header or no header, counts malformed/nonpositive rows, maps seconds to integer milliseconds, and adds `ENTRY_OVERHEAD=64` once to each unique object's working-set estimate. A separate optional TTFB sensitivity mode rounds seconds to integer microseconds in Python and labels the result **latency proxy, not origin recomputation cost or USD**; this archive has no hit/miss `X-Cache` flag. The default replay is hit/byte-hit rate only, across LRU, LFU, GDSF-f1, and Adaptive at 1%, 5%, and 10% of observed unique-key logical bytes. Tiny samples are marked format smoke tests. This is a **read-only projection**: Twitter SET/DELETE effects are skipped and every miss is filled. The bounded workflow download uses one connection per attempt, a descriptive User-Agent, 45-second read timeout, at most three attempts, and a 256 MiB archive cap; its metadata records URL, bytes, SHA-256, fetch time, and adapter counts. No public trace results are claimed before Run #6 executes. Example with locally obtained, unbundled trace segments:
 
 ```sh
 python3 scripts/bench/trace_adapter.py /path/to/cluster52.0.zst /tmp/eia-twitter.csv --max-ops 500000 --stats-json /tmp/eia-twitter-stats.json
 python3 scripts/bench/public_trace.py /path/to/cluster52.0.zst --max-ops 500000 --output-dir /tmp/eia-twitter-results
+python3 scripts/bench/public_trace.py /path/to/cache-t-15.gz --format wikimedia-2019-text --max-ops 500000 --output-dir /tmp/eia-wikimedia-results
+# Optional proxy sensitivity, reported in integer TTFB microseconds, never USD:
+python3 scripts/bench/public_trace.py /path/to/cache-t-15.gz --format wikimedia-2019-text --ttfb-proxy --max-ops 500000 --output-dir /tmp/eia-wikimedia-proxy
 ```
 
-**Track 4:** Each EIA-only burst first runs an uncoalesced concurrent GET→10 ms simulated fill→SET baseline, deletes the key, then runs concurrent `CACHE.LEASE.ACQUIRE`→`WAIT`/retry or `LEASE`→10 ms fill→`COMMIT`. It records actual baseline/lease fills, their difference, unique waited requests, WAIT reply count, end-to-end p50/p95/p99, `stampede_avoided_micro_usd`, and checks that `CACHE.LEASE.STATUS` has no active lease after every cycle. **`stampede_avoided_micro_usd` is a retry-inclusive WAIT-reply-weighted estimate, not measured prevented fill expenditure.** The additive `contended_lease_commits` counter counts committed lease epochs with at least one WAIT, not clients or prevented fills. Financial lease accounting remains separate from eviction savings. The fill delay occurs in clients, outside the server mutex. There is no equivalent fencing lease in Redis/Valkey/Memcached, so no external lease row is made.
+**Track 4:** Each EIA-only burst first runs an uncoalesced concurrent GET→10 ms simulated fill→SET baseline, deletes the key, then runs concurrent `CACHE.LEASE.ACQUIRE`→`WAIT`/retry or `LEASE`→10 ms fill→`COMMIT`. It records actual baseline/lease fills, their difference, unique waited requests, WAIT reply count, `contended_lease_commits`, end-to-end p50/p95/p99, and checks that `CACHE.LEASE.STATUS` has no active lease after every cycle. **`stampede_avoided_micro_usd` is a retry-inclusive WAIT-reply-weighted estimate, not measured prevented fill expenditure.** The additive `contended_lease_commits` counter counts committed lease epochs with at least one WAIT, not clients or prevented fills. Financial lease accounting remains separate from eviction savings. The fill delay occurs in clients, outside the server mutex. There is no equivalent fencing lease in Redis/Valkey/Memcached, so no external lease row is made.
 
 In [successful manual Run #4](https://github.com/shayen71421/eia/actions/runs/52050618549), each of five controlled rounds used 20 bursts × 16 clients at an assumed 10,000 µUSD per fill. The measured baseline-minus-lease fill difference is shown **side by side** with the preserved v1 WAIT-weighted counter; these are distinct quantities, and neither establishes realized cash savings. The new `contended_lease_commits` field did not exist in that run and is not retroactively reported.
 
@@ -37,7 +43,42 @@ In [successful manual Run #4](https://github.com/shayen71421/eia/actions/runs/52
 | GDSF | 320 | 20 | 300 | 3,000,000 µUSD | 2,234 | 22,340,000 µUSD |
 | Adaptive | 320 | 20 | 300 | 3,000,000 µUSD | 2,245 | 22,450,000 µUSD |
 
-Local smoke checks confirmed all four tracks run. With 300 timed synthetic eviction-pressure requests, 64 KiB EIA caps produced 245 LRU, 114 GDSF, and 245 Adaptive evictions (one run only; not a comparative result). A separate 20,000-request EIA-only check at the default 2 MiB cap produced 9,661 LRU, 4,640 GDSF, and 4,633 Adaptive evictions; this confirms sustained pressure. A tiny pipelined raw smoke showed EIA P=16 throughput far below P=1; its cause has **not** been isolated, and the full Run #3 samples and CPU counters should guide follow-up. These local smoke values are not GitHub Run #3 measurements.
+### Verified Run #5, before reply batching
+
+The [successful Run #5 artifact](https://github.com/shayen71421/eia/actions/runs/52101426666) contains 360 raw throughput rows, 30 synthetic eviction rows, and 15 lease rows (five runs per configuration). Its GitHub runner was a 4-vCPU Intel Xeon 6973P-C VM; Run #4 used a 4-vCPU AMD EPYC 7763 VM. Cross-run throughput differences therefore cannot be assigned solely to a code change. Run #5 had `TCP_NODELAY` but still wrote each RESP reply separately. The numbers below are medians across five raw samples in operations/second.
+
+| GET clients / pipeline | EIA LRU | EIA GDSF | EIA Adaptive | Redis | Valkey |
+|---|---:|---:|---:|---:|---:|
+| 1 / 16 | 139,111 | 128,410 | 113,818 | 263,579 | 278,222 |
+| 64 / 1 | 135,135 | 135,135 | 108,696 | 147,059 | 151,515 |
+| 64 / 16 | 277,944 | 278,000 | 111,111 | 1,669,333 | 1,669,333 |
+
+At 64 clients and P=16, SET medians were 185,370 LRU, 172,586 GDSF, 84,881 Adaptive, and 1,252,000 for each Redis and Valkey. Adaptive remains a negative throughput result: it barely benefits from pipelining in this sample. EIA also still trails Redis/Valkey at P=16. This is the motivation for the separate read-only adaptive hot-path inspection; it is not a claim that one specific operation has been isolated by profiling.
+
+Run #5's synthetic eviction trace produced the same EIA economics across all five runs: LRU 10,349 hits / 9,651 misses, 9,661 evictions, 49,207,800 assumed µUSD; GDSF 12,974 / 7,026, 4,640 evictions, 24,531,900 assumed µUSD; Adaptive 12,784 / 7,216, 4,633 evictions, 26,521,000 assumed µUSD. Median throughput was 19,408 / 20,722 / 19,938 ops/s respectively. Different server memory accounting prevents a like-for-like hit-rate ranking against Redis/Valkey/Memcached at the same nominal cap.
+
+| Run #5 lease policy | Baseline fills | Leased fills | Fewer measured fills | Assumed cost of difference | Median WAIT replies | Median v1 WAIT-weighted µUSD |
+|---|---:|---:|---:|---:|---:|---:|
+| LRU | 320 | 20 | 300 | 3,000,000 | 2,274 | 22,740,000 |
+| GDSF | 320 | 20 | 300 | 3,000,000 | 2,274 | 22,740,000 |
+| Adaptive | 320 | 20 | 300 | 3,000,000 | 2,288 | 22,880,000 |
+
+The Run #5 CSV did not collect `contended_lease_commits`, although the server already exposed it. The updated Track 4 collector adds it to future rows. Run #5's Track 3 was a three-read **synthetic format smoke**, not a real public trace.
+
+### Local reply-batching isolation for Run #6 preparation
+
+On Kali Linux 7.2.15, Intel Core i3-1215U (8 logical CPUs), `rustc 1.100.1` and `redis-benchmark 8.0.6`, we compared the same release binary configuration before and after **reply batching only**, with `TCP_NODELAY` enabled in both. Each row used three fresh-server samples of 200,000 requests, the same 4 MiB cap, and `redis-benchmark -t get|set --csv`. The values are min / median / max ops/s; this is a local comparison, not GitHub runner data.
+
+| Workload | Before batching | Reply batching (64 KiB cap) |
+|---|---:|---:|
+| GET, 1 client, P=16 | 288,184 / 299,850 / 315,956 | 664,452 / 819,672 / 934,579 |
+| SET, 1 client, P=16 | 232,288 / 236,128 / 249,688 | 581,395 / 626,959 / 647,249 |
+| GET, 64 clients, P=16 | 625,000 / 628,931 / 740,741 | 947,867 / 980,392 / 985,222 |
+| GET, 1 client, P=1 | 91,954 / 92,166 / 98,474 | 89,928 / 89,969 / 92,678 |
+
+The P=1 samples slightly favored the original path, so batching is a pipelined-throughput improvement, not a universal latency win. No multi-command single-lock dispatch was implemented or measured. A separate same-machine `TCP_NODELAY` A/B earlier measured 360 → 168,000 GET P=16 ops/s; that isolates the prior Nagle/delayed-ACK stall from the later batching effect. The earlier 5,000-request disconnect could not be reproduced with the preserved pre-batching code or the bounded batching change: GET and SET at 5,000 and 50,000 requests, 1 and 64 clients, P=16 all completed with exit 0. The client emitted only `WARNING: Could not fetch server CONFIG` for EIA's RESP2 subset. A 5,000-reply mixed error/OK/partial-QUIT integration test now verifies reply order and flush-before-close. This evidence does not establish the exact cause of the earlier one-off disconnect.
+
+Historical local smoke checks confirmed all four tracks run. With 300 timed synthetic eviction-pressure requests, 64 KiB EIA caps produced 245 LRU, 114 GDSF, and 245 Adaptive evictions (one run only; not a comparative result). A separate 20,000-request EIA-only check at the default 2 MiB cap produced 9,661 LRU, 4,640 GDSF, and 4,633 Adaptive evictions; this confirms sustained pressure. The early tiny pipelined raw smoke showed EIA P=16 throughput far below P=1; the later same-machine `TCP_NODELAY` A/B and reply-batching isolation above address that observation. These local smoke values are not GitHub Run #3 measurements.
 
 ## Interleaved manual benchmark workflow
 

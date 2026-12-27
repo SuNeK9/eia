@@ -1,3 +1,4 @@
+import gzip
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,6 +25,30 @@ class TraceAdapterTest(unittest.TestCase):
             result = convert(source, output, 10)
             self.assertEqual(result['kept_gets'], 1)
             self.assertIn('name%2Cpart', output.read_text())
+
+    def test_wikimedia_header_bad_rows_and_ttfb_integer_proxy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'converted.csv'
+            source = Path('benches/wikimedia_sample_synthetic.tsv')
+            result = convert(source, output, 10, 'wikimedia-2019-text', True)
+            self.assertEqual(result['kept_gets'], 7)
+            self.assertEqual(result['skipped_malformed_or_nonpositive'], 3)
+            self.assertEqual(result['unique_keys'], 4)
+            self.assertEqual(result['observed_working_set_bytes'],
+                             sum((len(key) + size + 64) for key, size in
+                                 [('wiki-a', 128), ('wiki-b', 64),
+                                  ('wiki-f', 256), ('wiki-g', 16)]))
+            self.assertIn('0,wiki-a,128,1235,', output.read_text())
+            no_header = Path(directory) / 'no-header.tsv'
+            no_header.write_text('12.5\tkey\t8\t0.0000015\n')
+            result = convert(no_header, output, 10, 'wikimedia-2019-text', True)
+            self.assertEqual(result['kept_gets'], 1)
+            self.assertIn('12500,key,8,2,', output.read_text())
+            compressed = Path(directory) / 'sample.tsv.gz'
+            with gzip.open(compressed, 'wt') as stream:
+                stream.write(source.read_text())
+            result = convert(compressed, output, 10, 'wikimedia-2019-text')
+            self.assertEqual(result['kept_gets'], 7)
 
 
 if __name__ == '__main__':
