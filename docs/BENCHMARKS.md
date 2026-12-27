@@ -6,7 +6,7 @@ The manual workflow separates four measurements. Trigger **Actions → Manual be
 
 The first Run #3 attempt stopped during the first raw warmup: Ubuntu's `redis-benchmark 7.0.15` rejected `--seed`, which the local 8.0.6 client supports. No timed raw sample was completed, so that attempt supplies no performance comparison. The runner now probes `--help`, omits `--seed` on older clients, and prints the RNG mode in the log.
 
-For Run #7 select `rounds=5`, `raw_requests=20000`, `raw_requests_p16=200000`, `eviction_ops=20000`, `include_external=true`, `run_public_trace=true`, `real_trace_format=wikimedia-2019-text`, `real_trace_url=https://analytics.wikimedia.org/published/datasets/caching/2019/text/cache-t-15.gz`, and `real_trace_max_ops=500000`. The workflow runs tiny synthetic Twitter and Wikimedia format checks separately. When the real Wikimedia replay succeeds, it emits a hit-rate table plus a separate **TTFB latency-proxy sensitivity (not origin cost or USD)** table. The archive is removed from `/tmp` before the job ends.
+Run #7 used `rounds=5`, `raw_requests=20000`, `raw_requests_p16=200000`, `eviction_ops=20000`, `include_external=true`, `run_public_trace=true`, `real_trace_format=wikimedia-2019-text`, `real_trace_url=https://analytics.wikimedia.org/published/datasets/caching/2019/text/cache-t-15.gz`, and `real_trace_max_ops=500000`. The workflow runs tiny synthetic Twitter and Wikimedia format checks separately. The real Wikimedia replay emits a hit-rate table plus a separate **TTFB latency-proxy sensitivity (not origin cost or USD)** table. The archive is removed from `/tmp` before the job ends.
 
 Build once and run each track locally from the repository root:
 
@@ -90,7 +90,7 @@ At 64 clients and P=16, median SET throughput was 270,270 ops/s for LRU and GDSF
 | 10% · 776,461,860 B | LRU / GDSF-f1 / Adaptive | 116,928 / 383,072 | 23.386% | 28.704% | 359,159 |
 | 10% · 776,461,860 B | LFU | 134,432 / 365,568 | 26.886% | 33.907% | 343,523 |
 
-This match is expected for **unpriced** traffic. The v1 cost model resolves absent cost inputs to `0 micro_usd` (original `SPEC.md` §7); GDSF's frequency × cost term is then zero and equal-priority entries use recency tie-breaking. Adaptive is a later, strictly **cost-only** extension: its window comparison does not switch when current production cost is zero. We do not assign a made-up `1 µUSD` to Wikimedia requests. LFU's higher hit rate on this read-only slice is a real negative result for staying on LRU here, not evidence about unknown monetary cost. The Run #6 workflow did **not** run the separate TTFB proxy table; Run #7 will run it for Wikimedia, labeled as latency sensitivity rather than origin cost or USD.
+This match is expected for **unpriced** traffic. The v1 cost model resolves absent cost inputs to `0 micro_usd` (original `SPEC.md` §7); GDSF's frequency × cost term is then zero and equal-priority entries use recency tie-breaking. Adaptive is a later, strictly **cost-only** extension: its window comparison does not switch when current production cost is zero. We do not assign a made-up `1 µUSD` to Wikimedia requests. LFU's higher hit rate on this read-only slice is a real negative result for staying on LRU here, not evidence about unknown monetary cost. The Run #6 workflow did **not** run the separate TTFB proxy table; Run #7 ran it for Wikimedia, labeled as latency sensitivity rather than origin cost or USD.
 
 **Synthetic assumed-cost eviction pressure.** Each policy saw the same 20,000-operation Zipf/phase-shift trace under a nominal 2 MiB cap. EIA assumed 10,000 µUSD for 64-byte objects and 100 µUSD for 16 KiB objects; external server costs remain `NA`.
 
@@ -113,6 +113,38 @@ Memcached's median throughput exceeded all EIA rows in this run. It uses ASCII r
 | GDSF | 320 / 20 | 300 | 20 | 2,351 | 23,510,000 | 0 / 0 |
 | Adaptive | 320 / 20 | 300 | 20 | 2,327 | 23,270,000 | 0 / 0 |
 
+### Run #7 · 2026-12-27
+
+The supplied artifact has five rounds each of 360 raw, 30 synthetic eviction, and 15 lease rows, plus both real Wikimedia replay modes. The GitHub VM had four Intel Xeon 6975P-C vCPUs. P=16 samples now use **200,000 timed requests** while P=1 remains at 20,000; the longer sample reduces the relative impact of `redis-benchmark`'s integer-millisecond timing steps. These are shared-VM snapshots, so even with the same reported CPU model as Run #6, cross-run changes are not isolated speedups.
+
+| 64-client raw GET, P=16 | Median ops/s over 5 runs |
+|---|---:|
+| EIA LRU | 414,079 |
+| EIA GDSF | 374,532 |
+| EIA Adaptive | 149,031 |
+| Memcached | 676,977 |
+| Valkey | 1,834,862 |
+| Redis | 1,869,159 |
+
+Adaptive remains slower than direct LRU and GDSF. Redis/Valkey remained roughly 4.5–5× faster than direct EIA policies on this saturated pipelined GET case. Memcached uses a separate native ASCII client, so its latency and throughput are not a direct RESP2 comparison.
+
+The **500,000-request real Wikimedia hit-rate replay** reproduced Run #6 exactly, using the same archive SHA-256 (`925acb45f3656ab001566c85077f77d11b8be0990a963928cc1d72cb60f0dd60`). At the 10% byte cap, LFU reached **26.886%** hit rate versus **23.386%** for LRU, GDSF-f1, and cost-only Adaptive. The cost-only rule above still applies; no unit-cost fallback was added.
+
+The separate **TTFB latency-proxy sensitivity** replay used integer microseconds derived from `time_firstbyte`. At the 10% byte cap:
+
+| Policy | Hits | TTFB proxy µs on misses | Proxy reduction vs LRU | Hit-count change vs LRU |
+|---|---:|---:|---:|---:|
+| LRU | 116,928 | 43,095,381,875 | baseline | baseline |
+| LFU | 134,432 | 42,900,250,889 | 0.5% | +15.0% |
+| GDSF-f1 | 55,766 | 40,331,748,234 | 6.4% | −52.3% |
+| Adaptive | 63,910 | 40,719,012,845 | 5.5% | −45.3% |
+
+GDSF-f1 and Adaptive lower this proxy sum while losing many hits. **TTFB is response latency, not verified origin recomputation cost or USD; the source has no `X-Cache` hit/miss flags.** These proxy sums are not monetary savings. The hit-rate replay and TTFB sensitivity replay are separate experiments with different scoring inputs.
+
+On the **synthetic assumed-cost** eviction trace, Memcached had the highest median throughput at **36,257 ops/s**; EIA LRU, GDSF, and Adaptive recorded **28,271**, **26,512**, and **28,057 ops/s**. EIA's estimated costs remained **49,207,800**, **24,531,900**, and **26,521,000 µUSD** respectively. Memcached's ASCII protocol and slab memory accounting differ from EIA's RESP2/logical cap; no cost is invented for it.
+
+Every lease policy recorded **320 actual baseline fills, 20 leased fills, 300 fewer measured fills** (3,000,000 µUSD at the explicitly assumed 10,000 µUSD/fill), **20 contended lease commits**, zero stale-token errors, and zero leftover leases. Median WAIT replies were **2,335 LRU**, **2,342 GDSF**, and **2,352 Adaptive**; the corresponding v1 retry-inclusive WAIT-reply-weighted estimates were **23,350,000**, **23,420,000**, and **23,520,000 µUSD**. Those v1 counters are distinct from the measured fill difference.
+
 ### Same-machine hot-path probe after Run #6
 
 On a local Intel i3-1215U (8 logical CPUs), a temporary `/tmp` Rust release harness measured five rounds of 200,000 **100%-hit GETs** or 200,000 overwrites across 128 resident 64-byte values with zero cost and no TTL. Every case ended with 128 entries, 17,280 logical bytes, and zero evictions. The table gives medians in ns/op; direct `Cache` includes a production policy index, while `ServerState` also includes Shadow LRU and, for Adaptive, three candidate indexes. The state-mutex column takes and releases the mutex for every command; these are uncontended single-thread measurements, not a decomposition of 64-client lock waits.
@@ -133,6 +165,24 @@ A separate five-round, 200,000-request `redis-benchmark -P 16` local probe used 
 | 64 | 313,480 / 507,614 / 524,934 | 302,572 / 478,469 / 500,000 | 161,031 / 277,778 / 303,951 |
 
 `perf` and `cargo-flamegraph` were not installed locally. The probe does not isolate why EIA's entire network/protocol path trails Redis/Valkey on the GitHub VM; it identifies a measurable Adaptive candidate-update cost and a much smaller **uncontended** lock cost. Contended lock acquisition, RESP parsing/encoding, Tokio scheduling, and socket writes remain separate profiling targets.
+
+### Follow-up candidate-lookup A/B (not retained)
+
+On the same local i3-1215U, we temporarily removed redundant Adaptive candidate hash lookups by reusing the hit mask from `record_observation` and checking expiry within `Candidate::access`'s mutable lookup. Five rounds alternated **before/after binaries** and rotated LRU/GDSF/Adaptive order. Each sample used a fresh server, one preloaded hot key, 200,000 timed GETs, and a 4 MiB cap. Every sample returned **200,000 hits, zero misses, and zero production cost**; no eviction was possible with one resident key. Values are min / median / max ops/s, not cross-run GitHub figures.
+
+| Clients / pipeline | Policy | Before | Candidate lookup experiment |
+|---|---|---:|---:|
+| 1 / 16 | LRU | 337,268 / 431,965 / 506,329 | 277,778 / 483,092 / 514,139 |
+| 1 / 16 | GDSF | 228,050 / 429,185 / 502,513 | 261,438 / 400,000 / 501,253 |
+| 1 / 16 | Adaptive | 183,824 / 289,436 / 365,631 | 229,358 / 316,456 / 376,648 |
+| 64 / 1 | LRU | 94,295 / 113,122 / 139,373 | 67,935 / 112,045 / 129,534 |
+| 64 / 1 | GDSF | 69,252 / 109,349 / 133,067 | 116,822 / 119,689 / 135,777 |
+| 64 / 1 | Adaptive | 71,225 / 106,270 / 123,533 | 65,552 / 93,853 / 134,138 |
+| 64 / 16 | LRU | 347,826 / 406,504 / 498,753 | 383,877 / 402,414 / 514,139 |
+| 64 / 16 | GDSF | 288,600 / 361,011 / 511,509 | 227,273 / 388,350 / 481,928 |
+| 64 / 16 | Adaptive | 184,162 / 201,613 / 281,690 | 180,343 / 198,216 / 323,102 |
+
+The Adaptive 64-client P=16 median was slightly lower after the experiment, and sample ranges overlapped widely. Independent in-process medians also varied rather than showing a stable gain (Adaptive `ServerState` GET + uncontended mutex: 1,114 ns/op before, 1,292 after). The source experiment was **reverted**; this table documents a negative optimization result, not a shipped speedup. Candidate `HashMap`/`BTreeSet` updates remain a profiling target, and a larger policy-index rewrite or single-lock pipeline dispatch needs separate semantic tests and A/B evidence.
 
 ### Local reply-batching isolation for Run #6 preparation
 
