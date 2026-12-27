@@ -235,10 +235,11 @@ fn execute<P: EvictionPolicy>(
                 "adaptive_switches_total:{}\r\nadaptive_last_switch_reason:{}\r\nadaptive_lru_window_cost_micro_usd:{}\r\nadaptive_lfu_window_cost_micro_usd:{}\r\nadaptive_gdsf_f1_window_cost_micro_usd:{}\r\nadaptive_metadata_bytes:{}\r\n",
                 controller.switches(), controller.last_reason(), controller.window_costs()[0], controller.window_costs()[1], controller.window_costs()[2], controller.metadata_bytes())).unwrap_or_default();
             Ok(Frame::bulk(format!(
-                "# Server\r\nname:EIA\r\npolicy:{active}\r\n{adaptive_info}# Memory\r\nentries:{}\r\nused_memory:{}\r\nshadow_metadata_bytes:{}\r\n",
+                "# Server\r\nname:EIA\r\npolicy:{active}\r\n{adaptive_info}# Memory\r\nentries:{}\r\nused_memory:{}\r\nshadow_metadata_bytes:{}\r\npending_read_observations:{}\r\n",
                 state.cache().entry_count(),
                 stats.production_bytes,
-                stats.shadow_metadata_bytes
+                stats.shadow_metadata_bytes,
+                state.pending_count()
             )))
         }
         "COST.CLASS.SET" => {

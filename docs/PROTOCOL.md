@@ -16,7 +16,7 @@ Only the commands below are implemented. `COST.*` and `CACHE.LEASE.*` are **EIA 
 | `EXPIRE key seconds` | integer 1 or 0 | `seconds <= 0` deletes immediately and invalidates a lease even if key absent. |
 | `TTL key` | integer seconds, `-1`, or `-2` | `-1` means no TTL; `-2` means missing or expired. Remaining seconds are rounded down. |
 | `FLUSHDB` | `+OK` | Clears Production, Shadow, active leases, and pending misses. |
-| `INFO` | bulk text | Includes EIA, current active policy, entry and memory summary; adaptive mode adds switch count, last reason, candidate window costs, and metadata bytes. |
+| `INFO` | bulk text | Includes EIA, current active policy, entry and memory summary, and `pending_read_observations`; adaptive mode adds switch count, last reason, candidate window costs, and metadata bytes. |
 | `COST.CLASS.SET name micro_usd` | `+OK` or `-ERR` | Sets a class for subsequent writes. |
 | `COST.CLASS.GET name` | bulk JSON or null | JSON contains `name` and `micro_usd`. |
 | `COST.CLASS.LIST` | bulk JSON array | Sorted by class name. |
@@ -36,6 +36,8 @@ Costs are unsigned integer micro-USD. `COST_MS` is telemetry only unless `--ms-t
 `COST.STATS` returns exact integer `*_micro_usd` values alongside decimal USD strings. Ratios are computed for presentation and are `0.0` when their denominator is zero. `TOPKEYS` renders binary keys with lossy UTF-8 replacement in JSON; storage and RESP key matching remain binary-safe.
 
 The metrics listener accepts `GET /metrics` over HTTP/1.0 or HTTP/1.1 and returns Prometheus `text/plain; version=0.0.4`. HTTP/1.1 requires exactly one nonempty Host field. Other valid paths return 404. The request line, header fields and terminating blank line together must fit in 8 KiB and arrive within 2 seconds. Malformed or oversized headers return 400.
+
+`pending_read_observations` in `INFO` and the gauge `eia_pending_read_observations_current` in `/metrics` report one number, in every policy mode: the reads that missed in Production and still wait for a fill. A key has at most one, from its last missed `GET` or from its lease grant. It ends when the key is written or deleted, when its lease is released or runs out, after `--pending-miss-ttl-ms` for a `GET`, or on `FLUSHDB`. At most `max_entries` of them come from `GET`, where a new one replaces the oldest; one per lease grant comes on top, so the total can exceed `max_entries`. `COST.STATS RESET` leaves it alone. In adaptive mode it equals `pending_misses` in `COST.STATS`.
 
 **Verified with `redis-cli 8.0.6`:** `HELLO 3`, `CLIENT SETINFO LIB-NAME redis-cli`, and `COMMAND DOCS` each receive `-ERR unknown command`. The same TCP connection remains usable: subsequent `PING` and `GET` succeed; `redis-cli` printed no stderr warning and exited 0. `QUIT` is currently outside EIA's command subset. A raw RESP2 `QUIT` receives `-ERR unknown command`, and a following `PING` on that socket still receives `+PONG`. In stdin mode, `redis-cli` exits on `QUIT` without printing a reply; a one-shot `redis-cli QUIT` prints `ERR unknown command` and exits 0.
 
