@@ -145,6 +145,36 @@ On the **synthetic assumed-cost** eviction trace, Memcached had the highest medi
 
 Every lease policy recorded **320 actual baseline fills, 20 leased fills, 300 fewer measured fills** (3,000,000 µUSD at the explicitly assumed 10,000 µUSD/fill), **20 contended lease commits**, zero stale-token errors, and zero leftover leases. Median WAIT replies were **2,335 LRU**, **2,342 GDSF**, and **2,352 Adaptive**; the corresponding v1 retry-inclusive WAIT-reply-weighted estimates were **23,350,000**, **23,420,000**, and **23,520,000 µUSD**. Those v1 counters are distinct from the measured fill difference.
 
+### Two completed CI snapshots: Run #7 Xeon and 2026-12-27 AMD EPYC 9V74
+
+The later artifact does not contain a workflow run number, so it is identified here by date and CPU. Both jobs used four vCPUs, five runs per configuration, and 200,000 timed requests per P=16 raw sample. They ran on different shared VM CPU models; **differences between jobs do not prove a code speedup**. The within-job comparisons below use median ops/s for 64-client GET at P=16.
+
+| Server | Run #7 · Intel Xeon 6975P-C | 2026-12-27 · AMD EPYC 9V74 |
+|---|---:|---:|
+| EIA LRU | 414,079 | 589,970 |
+| EIA GDSF | 374,532 | 571,429 |
+| EIA Adaptive | 149,031 | 243,013 |
+| Memcached | 676,977 | 304,829 |
+| Valkey | 1,834,862 | 1,324,503 |
+| Redis | 1,869,159 | 1,333,333 |
+
+Within the Xeon job, Redis/LRU was **4.51×** and LRU/Adaptive **2.78×**; within the AMD job, those ratios were **2.26×** and **2.43×**. Memcached used a separate native ASCII client and different memory accounting, so its row is not a direct RESP2 comparison.
+
+The synthetic **assumed-cost** eviction trace reproduced the same effectiveness in both artifacts: GDSF had **64.9% hits / 24,531,900 µUSD** estimated recomputation versus LRU's **51.7% / 49,207,800 µUSD**, a **50.1%** lower assumed cost. Memcached's median throughput was **36,257 ops/s** on Xeon and **22,720 ops/s** on AMD; its monetary cost is unknown. Different accounting boundaries limit external hit-rate comparisons.
+
+The 500,000-request Wikimedia 2019 `cache-t-15.gz` hit-rate replay also reproduced the same 10% byte-cap result: **LFU 26.886%**, versus **23.386%** for LRU, GDSF-f1, and cost-only Adaptive. The separate TTFB sensitivity replay reproduced the Run #7 10% figures:
+
+| Policy | Hits | TTFB proxy µs on misses |
+|---|---:|---:|
+| LRU | 116,928 | 43,095,381,875 |
+| LFU | 134,432 | 42,900,250,889 |
+| GDSF-f1 | 55,766 | 40,331,748,234 |
+| Adaptive | 63,910 | 40,719,012,845 |
+
+GDSF-f1 lowered the proxy sum by **6.4%** and Adaptive by **5.5%** against LRU, while losing **52.3%** and **45.3%** of its hits, respectively. TTFB has no `X-Cache` hit/miss flags here: it is **not verified origin recomputation cost or USD**.
+
+Both jobs measured **320 baseline fills versus 20 leased fills**, or **300 fewer actual fills** (3,000,000 µUSD at the synthetic assumption of 10,000 µUSD/fill), **20 contended commits**, zero stale-token errors, and zero leftover leases. The Xeon job's retry-inclusive v1 WAIT-weighted counter was 23,350,000–23,520,000 µUSD across policies; the AMD job's was 23,120,000–23,390,000 µUSD. Those counters are estimates weighted by WAIT replies, **separate from the measured fill difference**.
+
 ### Same-machine hot-path probe after Run #6
 
 On a local Intel i3-1215U (8 logical CPUs), a temporary `/tmp` Rust release harness measured five rounds of 200,000 **100%-hit GETs** or 200,000 overwrites across 128 resident 64-byte values with zero cost and no TTL. Every case ended with 128 entries, 17,280 logical bytes, and zero evictions. The table gives medians in ns/op; direct `Cache` includes a production policy index, while `ServerState` also includes Shadow LRU and, for Adaptive, three candidate indexes. The state-mutex column takes and releases the mutex for every command; these are uncontended single-thread measurements, not a decomposition of 64-client lock waits.
