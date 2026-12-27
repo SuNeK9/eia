@@ -8,9 +8,13 @@ on:
         type: string
         default: '5'
       raw_requests:
-        description: Total requests per native raw throughput sample
+        description: Timed requests per P=1 raw throughput sample
         type: string
         default: '20000'
+      raw_requests_p16:
+        description: Timed requests per P=16 raw throughput sample
+        type: string
+        default: '200000'
       eviction_ops:
         description: Timed logical requests per eviction pressure sample
         type: string
@@ -106,6 +110,7 @@ jobs:
         env:
           BENCH_ROUNDS: ${{ inputs.rounds }}
           RAW_REQUESTS: ${{ inputs.raw_requests }}
+          RAW_REQUESTS_P16: ${{ inputs.raw_requests_p16 }}
           INCLUDE_EXTERNAL: ${{ inputs.include_external }}
         run: |
           trap 'echo "Raw benchmark failed; last 60 log lines:"; tail -n 60 bench-out/raw-run.log' ERR
@@ -115,6 +120,7 @@ jobs:
           fi
           python3 scripts/bench/raw_throughput.py \
             --rounds "$BENCH_ROUNDS" --requests "$RAW_REQUESTS" \
+            --requests-p16 "$RAW_REQUESTS_P16" \
             --servers "$servers" --raw-csv bench-out/raw.csv \
             --summary-md bench-out/raw-summary.md 2> bench-out/raw-run.log
       - name: Track 2 — eviction pressure and cost sensitivity
@@ -156,6 +162,10 @@ jobs:
             *) suffix=.csv ;;
           esac
           trace_file="$trace_dir/source$suffix"
+          proxy_flag=()
+          if [[ "$TRACE_FORMAT" == 'wikimedia-2019-text' ]]; then
+            proxy_flag=(--ttfb-proxy)
+          fi
           if ! python3 scripts/bench/download_trace.py "$TRACE_URL" "$trace_file" \
             --metadata bench-out/public-trace-download.json \
             > bench-out/public-trace-download.log 2> bench-out/public-trace-error.log; then
@@ -163,6 +173,7 @@ jobs:
             cat bench-out/public-trace-error.log | tee -a bench-out/public-trace-skip.txt
           elif ! python3 scripts/bench/public_trace.py "$trace_file" \
             --format "$TRACE_FORMAT" --real-trace --max-ops "$MAX_TRACE_OPS" \
+            "${proxy_flag[@]}" \
             --download-metadata bench-out/public-trace-download.json \
             --output-dir bench-out/public-trace \
             > bench-out/public-trace.log 2> bench-out/public-trace-error.log; then

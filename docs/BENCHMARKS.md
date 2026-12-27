@@ -2,17 +2,17 @@
 
 ## Four-track manual benchmark harness
 
-The manual workflow separates four measurements. Trigger **Actions → Manual benchmarks → Run workflow** on the branch containing this harness. Default inputs: `rounds=5`, `raw_requests=20000`, `eviction_ops=20000`, `include_external=true`, `run_public_trace=false`, `real_trace_url=https://analytics.wikimedia.org/published/datasets/caching/2019/text/cache-t-15.gz`, `real_trace_format=wikimedia-2019-text`, `real_trace_max_ops=500000`. The runner is `ubuntu-24.04` with a 90-minute job limit. Artifacts contain per-run CSV, Markdown summaries, environment/tool versions, and logs; downloaded datasets and converted request rows stay out of the artifact. A failed public trace download/conversion is logged as **SKIPPED** without fabricating rows. GitHub-hosted VMs are shared; results are same-job snapshots, not dedicated bare-metal throughput claims.
+The manual workflow separates four measurements. Trigger **Actions → Manual benchmarks → Run workflow** on the branch containing this harness. Default inputs: `rounds=5`, `raw_requests=20000` for P=1, `raw_requests_p16=200000` for P=16, `eviction_ops=20000`, `include_external=true`, `run_public_trace=false`, `real_trace_url=https://analytics.wikimedia.org/published/datasets/caching/2019/text/cache-t-15.gz`, `real_trace_format=wikimedia-2019-text`, `real_trace_max_ops=500000`. The runner is `ubuntu-24.04` with a 90-minute job limit. Artifacts contain per-run CSV, Markdown summaries, environment/tool versions, and logs; downloaded datasets and converted request rows stay out of the artifact. A failed public trace download/conversion is logged as **SKIPPED** without fabricating rows. GitHub-hosted VMs are shared; results are same-job snapshots, not dedicated bare-metal throughput claims.
 
 The first Run #3 attempt stopped during the first raw warmup: Ubuntu's `redis-benchmark 7.0.15` rejected `--seed`, which the local 8.0.6 client supports. No timed raw sample was completed, so that attempt supplies no performance comparison. The runner now probes `--help`, omits `--seed` on older clients, and prints the RNG mode in the log.
 
-For Run #6 select `rounds=5`, `raw_requests=20000`, `eviction_ops=20000`, `include_external=true`, `run_public_trace=true`, `real_trace_format=wikimedia-2019-text`, `real_trace_url=https://analytics.wikimedia.org/published/datasets/caching/2019/text/cache-t-15.gz`, and `real_trace_max_ops=500000`. The workflow always runs the tiny synthetic Twitter and Wikimedia format checks separately. A real-trace table appears only after a successful public download and replay; the archive is removed from `/tmp` before the job ends.
+For Run #7 select `rounds=5`, `raw_requests=20000`, `raw_requests_p16=200000`, `eviction_ops=20000`, `include_external=true`, `run_public_trace=true`, `real_trace_format=wikimedia-2019-text`, `real_trace_url=https://analytics.wikimedia.org/published/datasets/caching/2019/text/cache-t-15.gz`, and `real_trace_max_ops=500000`. The workflow runs tiny synthetic Twitter and Wikimedia format checks separately. When the real Wikimedia replay succeeds, it emits a hit-rate table plus a separate **TTFB latency-proxy sensitivity (not origin cost or USD)** table. The archive is removed from `/tmp` before the job ends.
 
 Build once and run each track locally from the repository root:
 
 ```sh
 cargo build --release --locked
-python3 scripts/bench/raw_throughput.py --rounds 5 --clients 1,16,64 --pipelines 1,16 --requests 20000 --warmup-requests 1000 --servers eia-lru,eia-gdsf,eia-adaptive,redis,valkey,memcached --raw-csv /tmp/eia-raw.csv --summary-md /tmp/eia-raw.md
+python3 scripts/bench/raw_throughput.py --rounds 5 --clients 1,16,64 --pipelines 1,16 --requests 20000 --requests-p16 200000 --warmup-requests 1000 --servers eia-lru,eia-gdsf,eia-adaptive,redis,valkey,memcached --raw-csv /tmp/eia-raw.csv --summary-md /tmp/eia-raw.md
 python3 scripts/bench/eviction_pressure.py --rounds 5 --ops 20000 --warmup-ops 2000 --keyspace 10000 --max-bytes 2097152 --servers eia-lru,eia-gdsf,eia-adaptive,redis,valkey,memcached --raw-csv /tmp/eia-pressure.csv --summary-md /tmp/eia-pressure.md
 python3 scripts/bench/public_trace.py benches/twitter_sample_synthetic.csv --synthetic-smoke --output-dir /tmp/eia-trace-smoke
 python3 scripts/bench/public_trace.py benches/wikimedia_sample_synthetic.tsv --format wikimedia-2019-text --ttfb-proxy --synthetic-smoke --output-dir /tmp/eia-wikimedia-smoke
@@ -23,7 +23,7 @@ python3 scripts/bench/stampede.py --rounds 5 --clients 16 --cycles 20 --fill-ms 
 
 **Track 2:** A deterministic synthetic Zipf α=1.1 read/fill trace has a 20% uniform cold tail, a halfway phase shift, 10,000 keys, and 64 B/16 KiB values under a 2 MiB nominal cap. A logical operation is GET, followed by SET on miss; its timed latency includes the fill SET. Warmup is excluded and stats are reset or differenced. The cost assumptions are **10,000 µUSD per 64 B object and 100 µUSD per 16 KiB object**; only EIA rows show their integer assumed recomputation cost, independently checked against `COST.STATS`. External rows report hit/byte-hit rate, eviction, RSS and timing, **no dollars**. Expirations are zero by design because this workload has no TTL. Redis/Valkey use `allkeys-lru`; Memcached uses its default slab policy. Nominal byte caps have different server accounting boundaries. The workload is synthetic and makes no production savings claim.
 
-**Track 3:** [Twitter's cache-trace](https://github.com/twitter/cache-trace) describes seven headerless CSV columns: `timestamp` (seconds), anonymized key, key size, value size, client ID, operation, TTL. The released data/documentation carry [CC-BY-4.0](https://github.com/twitter/cache-trace/blob/master/LICENSE); attribute the source if publishing a result. `trace_adapter.py` streams plain CSV or `.zst` (`zstd` executable required), retains GET/GETS, logs kept/skipped counts, and emits the local trace schema. It also streams [Wikimedia's 2019 text `cache-t` archive](https://analytics.wikimedia.org/published/datasets/caching/2019/text/) from plain or `.gz` TSV: `relative_unix`, `hashed_host_path_query`, `response_size`, `time_firstbyte`. The converter accepts a header or no header, counts malformed/nonpositive rows, maps seconds to integer milliseconds, and adds `ENTRY_OVERHEAD=64` once to each unique object's working-set estimate. A separate optional TTFB sensitivity mode rounds seconds to integer microseconds in Python and labels the result **latency proxy, not origin recomputation cost or USD**; this archive has no hit/miss `X-Cache` flag. The default replay is hit/byte-hit rate only, across LRU, LFU, GDSF-f1, and Adaptive at 1%, 5%, and 10% of observed unique-key logical bytes. Tiny samples are marked format smoke tests. This is a **read-only projection**: Twitter SET/DELETE effects are skipped and every miss is filled. The bounded workflow download uses one connection per attempt, a descriptive User-Agent, 45-second read timeout, at most three attempts, and a 256 MiB archive cap; its metadata records URL, bytes, SHA-256, fetch time, and adapter counts. No public trace results are claimed before Run #6 executes. Example with locally obtained, unbundled trace segments:
+**Track 3:** [Twitter's cache-trace](https://github.com/twitter/cache-trace) describes seven headerless CSV columns: `timestamp` (seconds), anonymized key, key size, value size, client ID, operation, TTL. The released data/documentation carry [CC-BY-4.0](https://github.com/twitter/cache-trace/blob/master/LICENSE); attribute the source if publishing a result. `trace_adapter.py` streams plain CSV or `.zst` (`zstd` executable required), retains GET/GETS, logs kept/skipped counts, and emits the local trace schema. It also streams [Wikimedia's 2019 text `cache-t` archive](https://analytics.wikimedia.org/published/datasets/caching/2019/text/) from plain or `.gz` TSV: `relative_unix`, `hashed_host_path_query`, `response_size`, `time_firstbyte`. The converter accepts a header or no header, counts malformed/nonpositive rows, maps seconds to integer milliseconds, and adds `ENTRY_OVERHEAD=64` once to each unique object's working-set estimate. A separate optional TTFB sensitivity mode rounds seconds to integer microseconds in Python and labels the result **latency proxy, not origin recomputation cost or USD**; this archive has no hit/miss `X-Cache` flag. The default replay is hit/byte-hit rate only, across LRU, LFU, GDSF-f1, and Adaptive at 1%, 5%, and 10% of observed unique-key logical bytes. Tiny samples are marked format smoke tests. This is a **read-only projection**: Twitter SET/DELETE effects are skipped and every miss is filled. The bounded workflow download uses one connection per attempt, a descriptive User-Agent, 45-second read timeout, at most three attempts, and a 256 MiB archive cap; its metadata records URL, bytes, SHA-256, fetch time, and adapter counts. Run #6's real hit-rate results appear below; its TTFB proxy mode was not enabled. Example with locally obtained, unbundled trace segments:
 
 ```sh
 python3 scripts/bench/trace_adapter.py /path/to/cluster52.0.zst /tmp/eia-twitter.csv --max-ops 500000 --stats-json /tmp/eia-twitter-stats.json
@@ -64,6 +64,75 @@ Run #5's synthetic eviction trace produced the same EIA economics across all fiv
 | Adaptive | 320 | 20 | 300 | 3,000,000 | 2,288 | 22,880,000 |
 
 The Run #5 CSV did not collect `contended_lease_commits`, although the server already exposed it. The updated Track 4 collector adds it to future rows. Run #5's Track 3 was a three-read **synthetic format smoke**, not a real public trace.
+
+### Run #6 · 2026-12-27
+
+The supplied Run #6 artifact contains 360 raw rows, 30 synthetic eviction rows, 15 lease rows, and 12 real-trace hit-rate rows. All raw/eviction/lease configurations have five rounds. Its 4-vCPU GitHub runner used an Intel Xeon 6975P-C, while Run #5 used a Xeon 6973P-C. Run #6 used 20,000 timed requests per raw sample, versus 5,000 in Run #5. These different CPUs and sample lengths prevent a controlled cross-run speedup claim. At high throughput, 20,000 requests still quantize into integer-millisecond completion times: 20,000 / 0.011 seconds = 1,818,182 ops/s for Redis and Valkey at 64 clients, P=16. Run #7 raises P=16 to 200,000 timed requests; P=1 remains 20,000.
+
+Raw GET medians below are ops/s over five runs. The raw 128-key/64-byte set fits within the 4 MiB cap, so these measure transport and command handling rather than eviction quality.
+
+| Clients / pipeline | EIA LRU | EIA GDSF | EIA Adaptive | Redis | Valkey |
+|---|---:|---:|---:|---:|---:|
+| 1 / 16 | 416,667 | 487,805 | 243,902 | 384,615 | 384,615 |
+| 64 / 1 | 152,672 | 151,515 | 152,672 | 162,602 | 162,602 |
+| 64 / 16 | 400,000 | 357,143 | 153,846 | 1,818,182 | 1,818,182 |
+
+At 64 clients and P=16, median SET throughput was 270,270 ops/s for LRU and GDSF, 131,579 for Adaptive, 1,538,462 for Redis, and 1,666,667 for Valkey. Adaptive gained almost no GET throughput from P=1 to P=16 at 64 clients; the direct EIA policies did. Redis/Valkey still led EIA by roughly 4.5–5.1× on the pipelined 64-client GET comparison within this job. A single job on a shared VM is not a dedicated-host guarantee.
+
+**Real Wikimedia hit-rate replay.** The public `cache-t-15.gz` archive was 100,435,054 compressed bytes (SHA-256 `925acb45f3656ab001566c85077f77d11b8be0990a963928cc1d72cb60f0dd60`), fetched 2026-12-27 14:12:19 UTC. The first 500,000 request rows contained 273,221 unique keys and 7,764,618,608 logical working-set bytes (including EIA's 64-byte entry estimate once per key). The cold-start read-only projection fills every miss; it does not know the original cache's `X-Cache` hit/miss state or origin recomputation cost. All rows had zero expirations. These are **hit/byte-hit rates only; no USD savings are inferred**.
+
+| Byte cap | Policy | Hits / misses | Hit rate | Byte-hit rate | Evictions |
+|---|---|---:|---:|---:|---:|
+| 1% · 77,646,186 B | LRU / GDSF-f1 / Adaptive | 36,411 / 463,589 | 7.282% | 8.219% | 461,298 |
+| 1% · 77,646,186 B | LFU | 48,353 / 451,647 | 9.671% | 11.884% | 449,728 |
+| 5% · 388,230,930 B | LRU / GDSF-f1 / Adaptive | 85,006 / 414,994 | 17.001% | 20.575% | 403,609 |
+| 5% · 388,230,930 B | LFU | 100,642 / 399,358 | 20.128% | 25.798% | 388,729 |
+| 10% · 776,461,860 B | LRU / GDSF-f1 / Adaptive | 116,928 / 383,072 | 23.386% | 28.704% | 359,159 |
+| 10% · 776,461,860 B | LFU | 134,432 / 365,568 | 26.886% | 33.907% | 343,523 |
+
+This match is expected for **unpriced** traffic. The v1 cost model resolves absent cost inputs to `0 micro_usd` (original `SPEC.md` §7); GDSF's frequency × cost term is then zero and equal-priority entries use recency tie-breaking. Adaptive is a later, strictly **cost-only** extension: its window comparison does not switch when current production cost is zero. We do not assign a made-up `1 µUSD` to Wikimedia requests. LFU's higher hit rate on this read-only slice is a real negative result for staying on LRU here, not evidence about unknown monetary cost. The Run #6 workflow did **not** run the separate TTFB proxy table; Run #7 will run it for Wikimedia, labeled as latency sensitivity rather than origin cost or USD.
+
+**Synthetic assumed-cost eviction pressure.** Each policy saw the same 20,000-operation Zipf/phase-shift trace under a nominal 2 MiB cap. EIA assumed 10,000 µUSD for 64-byte objects and 100 µUSD for 16 KiB objects; external server costs remain `NA`.
+
+| Server | Median ops/s | Hits / misses | Hit rate | Evictions | Assumed cost µUSD | RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| EIA LRU | 26,799 | 10,349 / 9,651 | 51.7% | 9,661 | 49,207,800 | 9.13 |
+| EIA GDSF | 28,972 | 12,974 / 7,026 | 64.9% | 4,640 | 24,531,900 | 10.24 |
+| EIA Adaptive | 23,397 | 12,784 / 7,216 | 63.9% | 4,633 | 26,521,000 | 12.18 |
+| Redis | 23,531 | 7,523 / 12,477 | 37.6% | 12,451 | NA | 14.42 |
+| Valkey | 27,502 | 7,452 / 12,548 | 37.3% | 12,557 | NA | 14.54 |
+| Memcached | 29,473 | 12,396 / 7,604 | 62.0% | 5,197 | NA | 7.45 |
+
+Memcached's median throughput exceeded all EIA rows in this run. It uses ASCII rather than RESP2 and slab accounting rather than EIA's logical byte cap; Redis and Valkey also use different memory accounting. Those external hit rates are not a policy comparison under identical effective resident memory.
+
+**EIA-only lease lifecycle.** At the assumed 10,000 µUSD per fill, each policy measured 320 uncoalesced baseline fills and 20 leased fills, or 300 fewer actual fills (= 3,000,000 assumed µUSD). The v1 `stampede_avoided_micro_usd` remains a retry-inclusive **WAIT-reply-weighted estimate**, not the measured cost difference.
+
+| Policy | Baseline / leased fills | Fewer fills | Contended commits | Median WAIT replies | Median v1 weighted µUSD | Stale errors / leftover leases |
+|---|---:|---:|---:|---:|---:|---:|
+| LRU | 320 / 20 | 300 | 20 | 2,348 | 23,480,000 | 0 / 0 |
+| GDSF | 320 / 20 | 300 | 20 | 2,351 | 23,510,000 | 0 / 0 |
+| Adaptive | 320 / 20 | 300 | 20 | 2,327 | 23,270,000 | 0 / 0 |
+
+### Same-machine hot-path probe after Run #6
+
+On a local Intel i3-1215U (8 logical CPUs), a temporary `/tmp` Rust release harness measured five rounds of 200,000 **100%-hit GETs** or 200,000 overwrites across 128 resident 64-byte values with zero cost and no TTL. Every case ended with 128 entries, 17,280 logical bytes, and zero evictions. The table gives medians in ns/op; direct `Cache` includes a production policy index, while `ServerState` also includes Shadow LRU and, for Adaptive, three candidate indexes. The state-mutex column takes and releases the mutex for every command; these are uncontended single-thread measurements, not a decomposition of 64-client lock waits.
+
+| Policy | Direct Cache GET | ServerState GET, no mutex | ServerState GET + mutex | Direct Cache SET | ServerState SET, no mutex | ServerState SET + mutex |
+|---|---:|---:|---:|---:|---:|---:|
+| LRU | 179 | 332 | 371 | 343 | 591 | 591 |
+| GDSF | 198 | 427 | 430 | 366 | 630 | 688 |
+| Adaptive | 190 | 1,097 | 1,023 | 373 | 1,416 | 1,331 |
+
+The separately timed `AdaptiveController::record_read` path (three candidate updates) took a 534 ns/op median; Shadow LRU `access` took 137 ns/op; uncontended mutex lock/unlock alone took 13 ns/op. These independent figures are **not additive**, and laptop scheduling caused variation between rounds. They do support the candidate-index work as the largest measured Adaptive-specific read cost; no profiler-level call tree was available. A policy-index rewrite or multi-command single-lock dispatch was not attempted.
+
+A separate five-round, 200,000-request `redis-benchmark -P 16` local probe used one preloaded hot key and confirmed 200,000 hits / zero misses in every sample. The resulting min / median / max ops/s show high laptop variation, but Adaptive remained slower at 64 clients:
+
+| Clients | LRU | GDSF | Adaptive |
+|---:|---:|---:|---:|
+| 1 | 222,965 / 311,042 / 557,103 | 228,050 / 450,450 / 574,713 | 179,533 / 327,869 / 401,606 |
+| 64 | 313,480 / 507,614 / 524,934 | 302,572 / 478,469 / 500,000 | 161,031 / 277,778 / 303,951 |
+
+`perf` and `cargo-flamegraph` were not installed locally. The probe does not isolate why EIA's entire network/protocol path trails Redis/Valkey on the GitHub VM; it identifies a measurable Adaptive candidate-update cost and a much smaller **uncontended** lock cost. Contended lock acquisition, RESP parsing/encoding, Tokio scheduling, and socket writes remain separate profiling targets.
 
 ### Local reply-batching isolation for Run #6 preparation
 

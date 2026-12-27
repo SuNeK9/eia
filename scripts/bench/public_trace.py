@@ -97,8 +97,9 @@ def main():
                                          ttfb_proxy=True)
                 if proxy_metadata['kept_gets'] != metadata['kept_gets']:
                     raise RuntimeError('TTFB proxy replay retained a different number of rows')
-            out.write('\n## TTFB latency-proxy sensitivity (not verified origin recomputation cost; '
-                      '2019 cache-t lacks hit/miss X-Cache flags)\n\n')
+            out.write('\n## TTFB latency-proxy sensitivity (not origin cost or USD)\n\n'
+                      'The 2019 cache-t rows lack hit/miss X-Cache flags; TTFB measures '
+                      'response timing, not verified origin recomputation.\n\n')
             out.write('| Capacity | Policy | TTFB proxy µs on misses | Hits | Misses |\n'
                       '|---|---|---:|---:|---:|\n')
             for label, cap in caps:

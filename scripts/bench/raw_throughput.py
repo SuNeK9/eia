@@ -17,7 +17,7 @@ from tcp_compare import rss, server
 SERVERS = {'eia-lru': ('eia', 'lru'), 'eia-gdsf': ('eia', 'gdsf'),
            'eia-adaptive': ('eia', 'adaptive'), 'redis': ('redis-server', 'allkeys-lru'),
            'valkey': ('valkey-server', 'allkeys-lru'), 'memcached': ('memcached', 'default')}
-FIELDS = ('round', 'server', 'tool', 'operation', 'clients', 'pipeline', 'ops_s', 'p50_us',
+FIELDS = ('round', 'server', 'tool', 'operation', 'clients', 'pipeline', 'requests', 'ops_s', 'p50_us',
           'p95_us', 'p99_us', 'rss_bytes', 'peak_rss_bytes', 'client_cpu_pct', 'server_cpu_pct')
 
 
@@ -81,13 +81,13 @@ def write_summary(rows, path):
                   'Memcached pipeline latency is batch completion latency assigned to each request, '
                   'so compare its P=16 latency cautiously. CSV rows are separate SET and GET. '
                   'CPU% is process CPU time / elapsed wall time × 100.\n\n')
-        out.write('| Server | Tool | Operation | Clients | P | Runs | ops/s min / median / max | median p50/p95/p99 µs | median client/server CPU% | median RSS MiB |\n')
-        out.write('|---|---|---|---:|---:|---:|---:|---:|---:|---:|\n')
+        out.write('| Server | Tool | Operation | Clients | P | Timed requests | Runs | ops/s min / median / max | median p50/p95/p99 µs | median client/server CPU% | median RSS MiB |\n')
+        out.write('|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|\n')
         for key in sorted({(r['server'], r['operation'], r['clients'], r['pipeline']) for r in rows}):
             subset = [r for r in rows if (r['server'], r['operation'], r['clients'], r['pipeline']) == key]
             med = lambda field: statistics.median(float(r[field]) for r in subset)
             values = [float(r['ops_s']) for r in subset]
-            out.write(f'| {key[0]} | {subset[0]["tool"]} | {key[1]} | {key[2]} | {key[3]} | {len(subset)} | '
+            out.write(f'| {key[0]} | {subset[0]["tool"]} | {key[1]} | {key[2]} | {key[3]} | {subset[0]["requests"]} | {len(subset)} | '
                       f'{min(values):.0f} / {statistics.median(values):.0f} / {max(values):.0f} | '
                       f'{med("p50_us"):.1f}/{med("p95_us"):.1f}/{med("p99_us"):.1f} | '
                       f'{med("client_cpu_pct"):.1f}/{med("server_cpu_pct"):.1f} | '
@@ -100,6 +100,8 @@ def main():
     ap.add_argument('--clients', default='1,16,64')
     ap.add_argument('--pipelines', default='1,16')
     ap.add_argument('--requests', type=int, default=5000)
+    ap.add_argument('--requests-p16', type=int, default=200000,
+                    help='timed requests for P=16; separate from --requests for P=1')
     ap.add_argument('--warmup-requests', type=int, default=1000)
     ap.add_argument('--cooldown-s', type=float, default=2)
     ap.add_argument('--servers', default=','.join(SERVERS))
@@ -109,7 +111,7 @@ def main():
     ap.add_argument('--raw-csv', required=True)
     ap.add_argument('--summary-md', required=True)
     args = ap.parse_args()
-    if min(args.rounds, args.requests, args.keyspace, args.value_bytes, args.max_bytes) < 1 or args.warmup_requests < 0 or args.cooldown_s < 0:
+    if min(args.rounds, args.requests, args.requests_p16, args.keyspace, args.value_bytes, args.max_bytes) < 1 or args.warmup_requests < 0 or args.cooldown_s < 0:
         ap.error('invalid run settings')
     if any(int(value) < 1 for field in (args.clients, args.pipelines) for value in field.split(',')):
         ap.error('clients and pipelines must be positive')
@@ -149,6 +151,7 @@ def main():
             for operation in ('set', 'get'):
                 for clients in map(int, args.clients.split(',')):
                     for pipeline in map(int, args.pipelines.split(',')):
+                        timed_requests = args.requests_p16 if pipeline == 16 else args.requests
                         for name, binary, policy in order:
                             with server(binary, policy, args.max_bytes) as (port, pid):
                                 # Prepare identical keyspace before GET; warmup is excluded.
@@ -162,7 +165,7 @@ def main():
                                 import resource
                                 before = resource.getrusage(resource.RUSAGE_CHILDREN)
                                 sample, elapsed, server_cpu = run_benchmark(
-                                    port, pid, operation, clients, pipeline, args.requests,
+                                    port, pid, operation, clients, pipeline, timed_requests,
                                     args.keyspace, args.value_bytes, binary, memcached_tool,
                                     supports_seed)
                                 after = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -171,7 +174,8 @@ def main():
                                 rows.append(dict(round=round_number, server=name,
                                                  tool='native-rust-ascii' if binary == 'memcached' else 'redis-benchmark',
                                                  operation=operation.upper(),
-                                                 clients=clients, pipeline=pipeline, ops_s=sample['rps'],
+                                                 clients=clients, pipeline=pipeline,
+                                                 requests=timed_requests, ops_s=sample['rps'],
                                                  p50_us=float(sample['p50_us']),
                                                  p95_us=float(sample['p95_us']),
                                                  p99_us=float(sample['p99_us']),
