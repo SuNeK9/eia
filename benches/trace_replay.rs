@@ -1,8 +1,10 @@
 use bytes::Bytes;
 use eia::economics::CostInput;
-use eia::engine::{AdaptivePolicy, CacheConfig, EvictionPolicy, GdsfPolicy, LfuPolicy, LruPolicy};
+use eia::engine::{
+    AdaptivePolicy, AdmissionError, CacheConfig, EvictionPolicy, GdsfPolicy, LfuPolicy, LruPolicy,
+};
 use eia::lease::LeaseCoordinator;
-use eia::state::{ServerState, StateConfig};
+use eia::state::{ServerState, StateConfig, StateError};
 use std::{
     env, fs,
     time::{Duration, Instant},
@@ -114,7 +116,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if mode == "cost" {
                     cost_total = cost_total.saturating_add(cost as u128);
                 }
-                state.set(
+                match state.set(
                     row.key.clone(),
                     Bytes::from(vec![0; row.value_bytes]),
                     CostInput {
@@ -123,7 +125,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                     row.ttl.map(Duration::from_secs),
                     now,
-                )?;
+                ) {
+                    Ok(_) | Err(StateError::Admission(AdmissionError::Oversized)) => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
         state.sweep_expired(
