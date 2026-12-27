@@ -1,10 +1,39 @@
 # EIA benchmarks
 
+## Run #3 harness (measurement only; no GitHub results yet)
+
+The manual workflow now separates four measurements. Trigger **Actions → Manual benchmarks → Run workflow** on the branch containing this harness. Default inputs: `rounds=5`, `raw_requests=5000`, `eviction_ops=20000`, `include_external=true`, `run_public_trace=false`, `real_trace_url=''`, `max_trace_ops=500000`. The runner is `ubuntu-24.04` with a 90-minute job limit. Artifacts contain per-run CSV, Markdown summaries, environment/tool versions, and logs. A failed public trace download/conversion is logged as **SKIPPED** without fabricating rows. GitHub-hosted VMs are shared; results are same-job snapshots, not dedicated hardware claims. **No Run #3 numbers are claimed before execution.**
+
+Build once and run each track locally from the repository root:
+
+```sh
+cargo build --release --locked
+python3 scripts/bench/raw_throughput.py --rounds 5 --clients 1,16,64 --pipelines 1,16 --requests 5000 --warmup-requests 1000 --servers eia-lru,eia-gdsf,eia-adaptive,redis,valkey,memcached --raw-csv /tmp/eia-raw.csv --summary-md /tmp/eia-raw.md
+python3 scripts/bench/eviction_pressure.py --rounds 5 --ops 20000 --warmup-ops 2000 --keyspace 10000 --max-bytes 2097152 --servers eia-lru,eia-gdsf,eia-adaptive,redis,valkey,memcached --raw-csv /tmp/eia-pressure.csv --summary-md /tmp/eia-pressure.md
+python3 scripts/bench/public_trace.py benches/twitter_sample_synthetic.csv --synthetic-smoke --output-dir /tmp/eia-trace-smoke
+python3 scripts/bench/stampede.py --rounds 5 --clients 16 --cycles 20 --fill-ms 10 --raw-csv /tmp/eia-stampede.csv --summary-md /tmp/eia-stampede.md
+```
+
+**Track 1:** `redis-benchmark` drives EIA/Redis/Valkey via RESP2, using its native event loop and separate GET and SET tests at pipeline depths 1 and 16. A compiled, buffered Rust client drives Memcached's ASCII protocol if installed. The tools/protocols and pipeline latency definitions differ: the Memcached fallback assigns batch-completion latency to each request. Report the tool next to each row; do not treat small cross-protocol differences as server rankings. CPU% is process CPU time divided by wall time, so multicore utilization may exceed 100%. `redis-benchmark` can print `WARNING: Could not fetch server CONFIG` for EIA's RESP2 subset while still returning valid CSV. The 128-key/64-byte raw test fits within the 4 MiB cap and measures transport/command handling, **not eviction policy quality**. Each sample starts a fresh server; preload and warmup are excluded from timing. The exact nominal memory cap is passed to each server, but allocator/RSS accounting differs. No auth, TLS, or persistence is enabled; Redis/Valkey use `allkeys-lru`, Memcached uses its default policy.
+
+**Track 2:** A deterministic synthetic Zipf α=1.1 read/fill trace has a 20% uniform cold tail, a halfway phase shift, 10,000 keys, and 64 B/16 KiB values under a 2 MiB nominal cap. A logical operation is GET, followed by SET on miss; its timed latency includes the fill SET. Warmup is excluded and stats are reset or differenced. The cost assumptions are **10,000 µUSD per 64 B object and 100 µUSD per 16 KiB object**; only EIA rows show their integer assumed recomputation cost, independently checked against `COST.STATS`. External rows report hit/byte-hit rate, eviction, RSS and timing, **no dollars**. Expirations are zero by design because this workload has no TTL. Redis/Valkey use `allkeys-lru`; Memcached uses its default slab policy. Nominal byte caps have different server accounting boundaries. The workload is synthetic and makes no production savings claim.
+
+**Track 3:** [Twitter's cache-trace](https://github.com/twitter/cache-trace) describes seven headerless CSV columns: `timestamp` (seconds), anonymized key, key size, value size, client ID, operation, TTL. The released data/documentation carry [CC-BY-4.0](https://github.com/twitter/cache-trace/blob/master/LICENSE); attribute the source if publishing a result. `trace_adapter.py` streams plain CSV or `.zst` (`zstd` executable required), retains GET/GETS, logs kept/skipped counts, and emits the local trace schema. This is deliberately a **read-only projection**: SET/DELETE effects are skipped and the replay fills every miss, so it does not reproduce the complete production cache state. The optional URL download is limited to 256 MiB compressed and 500,000 retained reads by default. `public_trace.py` uses hit-rate mode only, at 1%, 5%, and 10% of observed unique-key logical bytes; it labels traces under 1,000 reads as format smoke tests. There are no invented costs. Example with a locally obtained, unbundled trace segment:
+
+```sh
+python3 scripts/bench/trace_adapter.py /path/to/cluster52.0.zst /tmp/eia-twitter.csv --max-ops 500000 --stats-json /tmp/eia-twitter-stats.json
+python3 scripts/bench/public_trace.py /path/to/cluster52.0.zst --max-ops 500000 --output-dir /tmp/eia-twitter-results
+```
+
+**Track 4:** Each EIA-only burst first runs an uncoalesced concurrent GET→10 ms simulated fill→SET baseline, deletes the key, then runs concurrent `CACHE.LEASE.ACQUIRE`→`WAIT`/retry or `LEASE`→10 ms fill→`COMMIT`. It records actual baseline/lease fills, their difference, unique waited requests, WAIT reply count, end-to-end p50/p95/p99, `stampede_avoided_micro_usd`, and checks that `CACHE.LEASE.STATUS` has no active lease after every cycle. A WAIT reply count is **not** a count of unique clients or actual prevented fills; financial lease accounting remains separate from eviction savings. The fill delay occurs in clients, outside the server mutex. There is no equivalent fencing lease in Redis/Valkey/Memcached, so no external lease row is made.
+
+Local smoke checks confirmed all four tracks run. With 300 timed synthetic eviction-pressure requests, 64 KiB EIA caps produced 245 LRU, 114 GDSF, and 245 Adaptive evictions (one run only; not a comparative result). A separate 20,000-request EIA-only check at the default 2 MiB cap produced 9,661 LRU, 4,640 GDSF, and 4,633 Adaptive evictions; this confirms sustained pressure. A tiny pipelined raw smoke showed EIA P=16 throughput far below P=1; its cause has **not** been isolated, and the full Run #3 samples and CPU counters should guide follow-up. These local smoke values are not GitHub Run #3 measurements.
+
 ## Interleaved manual benchmark workflow
 
-After the workflow file is merged into the default branch, open **Actions → Manual benchmarks → Run workflow** and select the desired branch. GitHub does not expose a new `workflow_dispatch` workflow from a feature branch alone. Inputs are `rounds` (default 5), `ops_per_client` (500), `clients` (`1,4,8,16,32,64`), and `include_external` (true). The workflow runs on `ubuntu-24.04`, attempts Redis, Valkey and Memcached installation independently, records exact installed versions and skip reasons, builds EIA, runs both synthetic trace modes and the TCP sweep, then puts the environment and summary tables in the run summary. The `eia-benchmark-results` artifact retains raw per-run CSV, summary Markdown, trace output, environment details and run log for 30 days. GitHub-hosted runners are shared VMs: comparisons within one job are useful snapshots, not dedicated bare-metal throughput claims. No GitHub runner result has been measured yet.
+Historical Run #2 used the previous Python TCP runner and the inputs `rounds=5`, `ops_per_client=500`, `clients=1,4,8,16,32,64`, `include_external=true`. Its [successful artifact](https://github.com/shayen71421/eia/actions/runs/51986867941) contains all 630 rows across five rounds. This 128-key/64-byte workload fit inside the 4 MiB cap and did not establish eviction-policy quality. The current Run #3 inputs and commands are documented above. GitHub-hosted runners are shared VMs: comparisons within one job are useful snapshots, not dedicated bare-metal throughput claims.
 
-Local full run:
+Historical Run #2 reproduction (Python client; the current four-track harness is above):
 
 ```sh
 cargo build --release --locked

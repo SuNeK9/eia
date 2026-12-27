@@ -7,18 +7,30 @@ on:
         description: Repetitions per configuration
         type: string
         default: '5'
-      ops_per_client:
-        description: Timed operations per client
+      raw_requests:
+        description: Total requests per native raw throughput sample
         type: string
-        default: '500'
-      clients:
-        description: Comma-separated client counts
+        default: '5000'
+      eviction_ops:
+        description: Timed logical requests per eviction pressure sample
         type: string
-        default: '1,4,8,16,32,64'
+        default: '20000'
       include_external:
         description: Install and compare external cache servers
         type: boolean
         default: true
+      run_public_trace:
+        description: Download and replay a bounded public trace
+        type: boolean
+        default: false
+      real_trace_url:
+        description: Plain or .zst Twitter cache-trace CSV URL (required when enabled)
+        type: string
+        default: ''
+      max_trace_ops:
+        description: Maximum kept GET/GETS records from the public trace
+        type: string
+        default: '500000'
 
 permissions:
   contents: read
@@ -30,16 +42,19 @@ concurrency:
 jobs:
   measure:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Provision benchmark clients
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends redis-tools zstd
       - name: Provision external servers
         if: inputs.include_external
         shell: bash
         run: |
-          sudo apt-get update
           for package in redis-server memcached valkey-server; do
             if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove "$package"; then
               echo "installed $package"
@@ -62,7 +77,7 @@ jobs:
             free -h
             rustc --version
             python3 --version
-            for binary in redis-server valkey-server memcached; do
+            for binary in redis-server valkey-server memcached redis-benchmark memtier_benchmark zstd; do
               if command -v "$binary" >/dev/null; then
                 echo "$binary:"
                 "$binary" --version
@@ -73,29 +88,70 @@ jobs:
           } > bench-out/env.txt 2>&1
       - name: Build release server
         run: cargo build --release --locked
-      - name: Run trace smoke modes
+      - name: Run synthetic trace smoke modes
         shell: bash
         run: |
           cargo bench --locked --bench trace_replay -- benches/sample_trace.csv 1024 hit > bench-out/trace-hit.txt
           cargo bench --locked --bench trace_replay -- benches/sample_trace.csv 1024 cost > bench-out/trace-cost.txt
-      - name: Run interleaved TCP comparisons
+      - name: Track 1 — native RESP2 raw throughput
         shell: bash
         env:
           BENCH_ROUNDS: ${{ inputs.rounds }}
-          BENCH_OPS: ${{ inputs.ops_per_client }}
-          BENCH_CLIENTS: ${{ inputs.clients }}
+          RAW_REQUESTS: ${{ inputs.raw_requests }}
           INCLUDE_EXTERNAL: ${{ inputs.include_external }}
         run: |
-          trap 'echo "Benchmark failed; last 60 log lines:"; tail -n 60 bench-out/tcp-run.log' ERR
+          trap 'echo "Raw benchmark failed; last 60 log lines:"; tail -n 60 bench-out/raw-run.log' ERR
           servers=eia-lru,eia-gdsf,eia-adaptive
           if [[ "$INCLUDE_EXTERNAL" == 'true' ]]; then
             servers="$servers,redis,valkey,memcached"
           fi
-          python3 scripts/bench/tcp_compare.py \
-            --rounds "$BENCH_ROUNDS" --ops-per-client "$BENCH_OPS" \
-            --clients "$BENCH_CLIENTS" --servers "$servers" \
-            --raw-csv bench-out/tcp-raw.csv --summary-md bench-out/tcp-summary.md \
-            2> bench-out/tcp-run.log
+          python3 scripts/bench/raw_throughput.py \
+            --rounds "$BENCH_ROUNDS" --requests "$RAW_REQUESTS" \
+            --servers "$servers" --raw-csv bench-out/raw.csv \
+            --summary-md bench-out/raw-summary.md 2> bench-out/raw-run.log
+      - name: Track 2 — eviction pressure and cost sensitivity
+        shell: bash
+        env:
+          BENCH_ROUNDS: ${{ inputs.rounds }}
+          EVICTION_OPS: ${{ inputs.eviction_ops }}
+          INCLUDE_EXTERNAL: ${{ inputs.include_external }}
+        run: |
+          trap 'echo "Eviction benchmark failed; last 60 log lines:"; tail -n 60 bench-out/eviction-run.log' ERR
+          servers=eia-lru,eia-gdsf,eia-adaptive
+          if [[ "$INCLUDE_EXTERNAL" == 'true' ]]; then
+            servers="$servers,redis,valkey,memcached"
+          fi
+          python3 scripts/bench/eviction_pressure.py \
+            --rounds "$BENCH_ROUNDS" --ops "$EVICTION_OPS" --servers "$servers" \
+            --raw-csv bench-out/eviction.csv --summary-md bench-out/eviction-summary.md \
+            2> bench-out/eviction-run.log
+      - name: Track 3 — synthetic adapter format smoke
+        run: |
+          python3 scripts/bench/public_trace.py benches/twitter_sample_synthetic.csv \
+            --synthetic-smoke --output-dir bench-out/trace-smoke > bench-out/trace-smoke.log
+      - name: Track 3 — optional public trace
+        if: inputs.run_public_trace
+        shell: bash
+        env:
+          TRACE_URL: ${{ inputs.real_trace_url }}
+          MAX_TRACE_OPS: ${{ inputs.max_trace_ops }}
+        run: |
+          if [[ -z "$TRACE_URL" ]]; then
+            echo 'SKIPPED: run_public_trace=true but real_trace_url is empty' | tee bench-out/public-trace-skip.txt
+          elif ! python3 scripts/bench/public_trace.py "$TRACE_URL" \
+            --max-ops "$MAX_TRACE_OPS" --output-dir bench-out/public-trace \
+            > bench-out/public-trace.log 2> bench-out/public-trace-error.log; then
+            echo 'SKIPPED: public trace conversion/replay failed; exact reason:' | tee bench-out/public-trace-skip.txt
+            cat bench-out/public-trace-error.log | tee -a bench-out/public-trace-skip.txt
+          fi
+      - name: Track 4 — EIA stampede lifecycle
+        shell: bash
+        env:
+          BENCH_ROUNDS: ${{ inputs.rounds }}
+        run: |
+          python3 scripts/bench/stampede.py --rounds "$BENCH_ROUNDS" \
+            --raw-csv bench-out/stampede.csv --summary-md bench-out/stampede-summary.md \
+            > bench-out/stampede-run.log
       - name: Show results in run summary
         if: always()
         shell: bash
@@ -105,8 +161,16 @@ jobs:
             echo '```text'
             cat bench-out/env.txt 2>/dev/null || true
             echo '```'
-            cat bench-out/tcp-summary.md 2>/dev/null || true
-            echo '## Trace smoke output'
+            cat bench-out/raw-summary.md 2>/dev/null || true
+            cat bench-out/eviction-summary.md 2>/dev/null || true
+            cat bench-out/trace-smoke/trace-summary.md 2>/dev/null || true
+            if [[ -f bench-out/public-trace-skip.txt ]]; then
+              cat bench-out/public-trace-skip.txt
+            else
+              cat bench-out/public-trace/trace-summary.md 2>/dev/null || true
+            fi
+            cat bench-out/stampede-summary.md 2>/dev/null || true
+            echo '## Original synthetic trace smoke output'
             echo '```text'
             cat bench-out/trace-hit.txt bench-out/trace-cost.txt 2>/dev/null || true
             echo '```'

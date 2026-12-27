@@ -53,53 +53,52 @@ def server(binary, policy, cap, cpu_set=None):
             proc.kill(); proc.wait(timeout=3)
         proc.stderr.close()
 
-def resp(sock, parts):
+def resp(sock, parts, reader=None):
+    reader = reader or sock.makefile('rb')
     data = b'*' + str(len(parts)).encode() + b'\r\n'
     for part in parts:
         b = str(part).encode()
         data += b'$' + str(len(b)).encode() + b'\r\n' + b + b'\r\n'
     sock.sendall(data)
-    first = sock.recv(1)
-    if not first:
+    line = reader.readline()
+    if not line:
         raise RuntimeError('connection closed')
-    line = bytearray()
-    while not line.endswith(b'\r\n'):
-        ch = sock.recv(1)
-        if not ch: raise RuntimeError('incomplete response')
-        line.extend(ch)
+    if not line.endswith(b'\r\n'):
+        raise RuntimeError('incomplete response')
+    first, line = line[:1], line[1:]
     if first in (b'+', b':', b'-'):
         if first == b'-': raise RuntimeError(line.decode(errors='replace'))
         return bytes(line)
     if first == b'$':
         n = int(line)
         if n >= 0:
-            remaining = n + 2
-            while remaining:
-                remaining -= len(sock.recv(remaining))
+            if len(reader.read(n + 2)) != n + 2:
+                raise RuntimeError('incomplete bulk response')
         return bytes(line)
     if first == b'*':
         # Lease replies are short arrays of bulk strings and integers.
         for _ in range(int(line)):
-            typ = sock.recv(1)
-            size = bytearray()
-            while not size.endswith(b'\r\n'): size.extend(sock.recv(1))
+            item = reader.readline()
+            typ, size = item[:1], item[1:]
             if typ == b'$':
-                remaining = int(size) + 2
-                while remaining: remaining -= len(sock.recv(remaining))
+                if len(reader.read(int(size) + 2)) != int(size) + 2:
+                    raise RuntimeError('incomplete array bulk response')
         return bytes(line)
     raise RuntimeError(f'unexpected RESP prefix {first!r}')
 
-def memcmd(sock, command, key, value):
+def memcmd(sock, command, key, value, reader=None):
+    reader = reader or sock.makefile('rb')
     if command == 'GET':
         sock.sendall(f'get {key}\r\n'.encode())
-        first = sock.makefile('rb', buffering=0).readline()
+        first = reader.readline()
         if first.startswith(b'VALUE '):
             n = int(first.split()[3]); remaining = n + 2
-            while remaining: remaining -= len(sock.recv(remaining))
-            sock.makefile('rb', buffering=0).readline()
+            if len(reader.read(remaining)) != remaining:
+                raise RuntimeError('incomplete memcached value')
+            reader.readline()
     else:
         sock.sendall(f'set {key} 0 0 {len(value)}\r\n'.encode() + value + b'\r\n')
-        reply = sock.makefile('rb', buffering=0).readline()
+        reply = reader.readline()
         if reply != b'STORED\r\n': raise RuntimeError(f'memcached SET failed: {reply!r}')
 
 def worker(port, kind, mix, count, warmup, seed, ready, go, stampede=False):
@@ -107,15 +106,16 @@ def worker(port, kind, mix, count, warmup, seed, ready, go, stampede=False):
     value = b'x' * 64
     with socket.create_connection(('127.0.0.1', port), 2) as sock:
         sock.settimeout(10)
+        reader = sock.makefile('rb')
         def request(i):
             key = f'k{(seed * 17 + i * 31) % 128}'
             op = 'GET' if (i * 37 + seed * 11) % 100 < mix else 'SET'
             if stampede:
-                resp(sock, ('CACHE.LEASE.ACQUIRE', f'hot{seed % 4}'))
+                resp(sock, ('CACHE.LEASE.ACQUIRE', f'hot{seed % 4}'), reader)
             elif kind == 'memcached':
-                memcmd(sock, op, key, value)
+                memcmd(sock, op, key, value, reader)
             else:
-                resp(sock, (op, key) if op == 'GET' else (op, key, value.decode()))
+                resp(sock, (op, key) if op == 'GET' else (op, key, value.decode()), reader)
         try:
             for i in range(warmup):
                 request(i)
