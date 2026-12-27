@@ -21,6 +21,20 @@ FIELDS = ('round', 'server', 'tool', 'operation', 'clients', 'pipeline', 'ops_s'
           'p95_us', 'p99_us', 'rss_bytes', 'peak_rss_bytes', 'client_cpu_pct', 'server_cpu_pct')
 
 
+def benchmark_supports_seed(help_text):
+    return '--seed <num>' in help_text
+
+
+def redis_benchmark_command(port, operation, clients, pipeline, requests, keyspace,
+                            value_bytes, supports_seed):
+    cmd = ['redis-benchmark', '-h', '127.0.0.1', '-p', str(port), '-c', str(clients),
+           '-n', str(requests), '-P', str(pipeline), '-r', str(keyspace), '-d',
+           str(value_bytes)]
+    if supports_seed:
+        cmd.extend(['--seed', '17'])
+    return cmd + ['--csv', '-t', operation]
+
+
 def process_cpu(pid):
     try:
         fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
@@ -30,14 +44,13 @@ def process_cpu(pid):
 
 
 def run_benchmark(port, pid, operation, clients, pipeline, requests, keyspace, value_bytes,
-                  kind, memcached_tool):
+                  kind, memcached_tool, supports_seed):
     if kind == 'memcached':
         cmd = [memcached_tool, str(port), str(clients), str(pipeline), str(requests),
                str(keyspace), str(value_bytes), operation.upper()]
     else:
-        cmd = ['redis-benchmark', '-h', '127.0.0.1', '-p', str(port), '-c', str(clients),
-               '-n', str(requests), '-P', str(pipeline), '-r', str(keyspace), '-d',
-               str(value_bytes), '--seed', '17', '--csv', '-t', operation]
+        cmd = redis_benchmark_command(port, operation, clients, pipeline, requests,
+                                      keyspace, value_bytes, supports_seed)
     start_cpu = process_cpu(pid)
     start = time.monotonic()
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
@@ -104,6 +117,14 @@ def main():
         raise SystemExit('redis-benchmark is required for RESP2 raw throughput')
     print('RESP2 load tool:', subprocess.run(['redis-benchmark', '--version'], capture_output=True,
                                        text=True, check=True).stdout.strip(), file=sys.stderr)
+    help_result = subprocess.run(['redis-benchmark', '--help'], capture_output=True,
+                                 text=True, check=True)
+    help_text = help_result.stdout + help_result.stderr
+    if '--csv' not in help_text:
+        raise SystemExit('redis-benchmark does not support the required --csv output')
+    supports_seed = benchmark_supports_seed(help_text)
+    print('RESP2 key RNG:', 'fixed --seed 17' if supports_seed else
+          'tool default (installed version has no --seed option)', file=sys.stderr)
     tempdir = tempfile.TemporaryDirectory(prefix='eia-bench-')
     memcached_tool = str(Path(tempdir.name) / 'memcached_load')
     selected = []
@@ -134,15 +155,16 @@ def main():
                                 if operation == 'get':
                                     run_benchmark(port, pid, 'set', 1, 1,
                                                   args.keyspace * 4, args.keyspace, args.value_bytes,
-                                                  binary, memcached_tool)
+                                                  binary, memcached_tool, supports_seed)
                                 run_benchmark(port, pid, operation, clients, pipeline,
                                               args.warmup_requests, args.keyspace, args.value_bytes,
-                                              binary, memcached_tool)
+                                              binary, memcached_tool, supports_seed)
                                 import resource
                                 before = resource.getrusage(resource.RUSAGE_CHILDREN)
                                 sample, elapsed, server_cpu = run_benchmark(
                                     port, pid, operation, clients, pipeline, args.requests,
-                                    args.keyspace, args.value_bytes, binary, memcached_tool)
+                                    args.keyspace, args.value_bytes, binary, memcached_tool,
+                                    supports_seed)
                                 after = resource.getrusage(resource.RUSAGE_CHILDREN)
                                 client_cpu = ((after.ru_utime + after.ru_stime) -
                                               (before.ru_utime + before.ru_stime))
